@@ -19,12 +19,13 @@ Hệ thống dự kiến tiếp nhận nhiều AI inference jobs, mỗi job có 
 
 ## System Architecture
 
-Kiến trúc dưới đây là thiết kế toàn hệ thống. Đã có contract T04, backend suy
-luận CPU/GPU T06, Resource Monitor T08 và queue/controller/scheduler của tuần 2.
-Entry point `edge_scheduler.main` ghép controller, backend thật và monitor để
-chạy một batch hữu hạn với CPU-only, GPU-only hoặc Round Robin. T10 có collector
-sự kiện và bảng terminal; T11 có profiling độc lập. Replay workload và benchmark
-Resource-aware vẫn cần bổ sung.
+Kiến trúc dưới đây là thiết kế toàn hệ thống. Project đã tích hợp contract T04,
+CPU/GPU ONNX backend, queue/controller, bốn scheduler, Resource Monitor,
+Metrics Collector, workload replay và profiling. Entry point `edge_scheduler.main`
+chạy pipeline thật. Các mở rộng T21–T33 bổ sung GPU worker pool, bounded batching,
+parallel preprocessing, batch-aware Resource-aware scheduling và adaptive batch
+collection wait. Kết quả benchmark chỉ được kết luận từ các lượt replay/audit,
+không suy từ smoke test.
 
 ```mermaid
 flowchart TD
@@ -76,10 +77,13 @@ Quy ước đo và công thức được xác định trong [Benchmark Plan](PLA
 
 ## Technology Stack
 
-T06 đã được kiểm tra trên Ubuntu/WSL2, Python 3.10.12, ONNX Runtime GPU 1.23.2,
-NVIDIA GTX 1650 4 GB. Backend dùng `CPUExecutionProvider` và `CUDAExecutionProvider`.
-Các dependencies trực tiếp và CUDA/cuDNN được khóa trong `requirements.txt`;
-phiên bản toàn bộ môi trường được lưu cùng từng lượt chạy T06.
+T06 backend smoke test ban đầu được thực hiện trên Ubuntu/WSL2, Python 3.10.12,
+ONNX Runtime GPU 1.23.2 và NVIDIA GTX 1650 4 GB. Các benchmark phần cứng chính
+T18–T33 được thực hiện trên NVIDIA GeForce RTX 5060 Laptop GPU. Backend dùng
+`CPUExecutionProvider` và `CUDAExecutionProvider`. Các dependencies trực tiếp và
+CUDA/cuDNN được khóa trong `requirements.txt`; phiên bản môi trường được lưu
+cùng từng lượt chạy. Không dùng service-time profile đã hiệu chuẩn trên GPU này
+cho thiết bị khác nếu chưa hiệu chuẩn lại.
 
 ## Project Scope
 
@@ -100,60 +104,112 @@ Phiên bản đầu không bao gồm train model mới, viết CUDA kernel, GPU 
 
 ## Repository Structure
 
-Mã nguồn được chia thành bốn package theo trách nhiệm:
+Mã nguồn sử dụng src layout. Mỗi package có một trách nhiệm rõ ràng; hướng đọc,
+luồng runtime, dependency rules và hướng dẫn debug nằm trong
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ```text
 src/edge_scheduler/
-├── __init__.py       # Public exports của Job và các contract chung
-├── main.py           # CLI chạy pipeline thật và quản lý vòng đời lượt chạy
-├── core/            # Models, interfaces, contracts và validation
-├── runtime/         # Controller, queues, schedulers và shutdown
-├── inference/       # ONNX backends, model registry, preprocessing, verification
-└── monitoring/      # System/GPU probes, resource samples, monitor và CSV logger
+├── __init__.py
+├── cli.py               # CLI arguments and validation
+├── main.py              # Composition root and pipeline lifecycle
+├── artifacts.py         # Run directories and latest-run metadata
+├── reporting.py         # Reports from saved run artifacts
+├── core/                # Jobs, devices, contracts and interfaces
+├── workload/            # Workload generation, manifests and replay
+├── inference/           # ONNX backends, preprocessing and model registry
+├── monitoring/          # CPU/GPU probes and resource telemetry
+└── runtime/
+    ├── queues.py
+    ├── schedulers.py
+    ├── service_profiles.py
+    ├── resource_aware.py
+    ├── adaptive_batching.py
+    ├── worker_loop.py   # Backend execution; emits messages only
+    ├── controller.py   # Job lifecycle, dispatch and graceful shutdown
+    └── backend_adapter.py
 ```
 
-Import implementation qua package tương ứng, ví dụ
-`from edge_scheduler.runtime.controller import Controller`.
-Các public exports như `from edge_scheduler import Job, Device` vẫn dùng được.
+Repository-level resources:
 
-| File | Vai trò |
-|---|---|
-| `src/edge_scheduler/main.py` | Entry point chạy batch qua controller, backend thật và monitor |
-| `src/edge_scheduler/core/models.py`, `interfaces.py`, `contracts.py` | Job và hợp đồng giao tiếp T04 |
-| `src/edge_scheduler/runtime/controller.py`, `queues.py`, `schedulers.py`, `shutdown.py` | Queue, WorkerLoop, điều phối và vòng đời thực thi |
-| `src/edge_scheduler/runtime/backend_adapter.py`, `run_results.py` | Cập nhật worker registry, xuất job CSV và thống kê cuối lượt |
-| `src/edge_scheduler/inference/model_registry.py` | Hai model chuẩn và resolve đường dẫn từ project root |
-| `src/edge_scheduler/inference/preprocess.py` | Tiền xử lý dùng chung cho CPU/GPU |
-| `src/edge_scheduler/inference/onnx_backend.py` | Quản lý session, warm-up, suy luận, đóng tài nguyên |
-| `src/edge_scheduler/inference/cpu_backend.py`, `gpu_backend.py` | Hai backend T06 |
-| `src/edge_scheduler/inference/verification.py` | Đọc trace để xác nhận phép tính CUDA |
-| `scripts/T06_worker_test.py` | Chạy backend thật và lưu bằng chứng nghiệm thu |
-| `tests/test_t06_*.py` | Unit test và integration test CPU/GPU |
-| `models/`, `inputs/` | Hai model ONNX và ảnh mẫu |
-| `logs/t06/<run_id>/` | Summary, CSV, output NumPy và trace theo từng lượt |
-| `T06_report.md` | Kết quả T06 và hướng dẫn bàn giao cho T07 |
-| `src/edge_scheduler/monitoring/system_probe.py`, `gpu_probe.py` | Probe psutil và NVML của T08 |
-| `src/edge_scheduler/monitoring/monitoring_models.py`, `resource_monitor.py` | ResourceSample bất biến, WorkerRegistry, sampler và snapshot cache |
-| `src/edge_scheduler/monitoring/resource_log.py` | Writer CSV bất đồng bộ, queue có giới hạn và bộ đếm dropped samples |
-| `scripts/T08_monitor_test.py`, `tests/test_t08_*.py` | Harness kiểm tra độc lập, cùng T06 và unit/integration tests |
-| `logs/t08/<run_id>/`, `T08_report.md` | Log, config và kết quả nghiệm thu monitor |
-| `PLAN.md` | Requirements, kế hoạch triển khai và đánh giá |
+- `tests/` — milestone-oriented unit, integration and hardware acceptance tests.
+- `scripts/` — repeatable benchmark, calibration and audit commands.
+- `docs/` — architecture and development guidance.
+- `models/` and `inputs/` — external ONNX model and sample-image assets.
+- `logs/` and `reports/` — run outputs, benchmark evidence and course handover.
+
+Import implementation through its package, for example
+`from edge_scheduler.runtime.controller import Controller`. Public exports such
+as `from edge_scheduler import Job, Device` remain supported.
+
+The Python wheel contains the application package, not the large model weights
+or sample images. Keep those assets in a project data directory and point the
+application to it with `--root` or `EDGE_SCHEDULER_ROOT`.
 
 ## Setup
 
-Từ thư mục gốc, trên Linux/WSL2 x86-64 có NVIDIA driver hỗ trợ CUDA:
+### GPU environment đã kiểm chứng
+
+Từ project root trên Linux/WSL2 x86-64 có NVIDIA driver hỗ trợ CUDA:
 
 ```bash
 python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -e ".[dev]"
 nvidia-smi
 ```
 
-Nếu `.venv` đã có và chạy được T02/T03 thì dùng lại. Chỉ cài một distribution
-ONNX Runtime trong môi trường; `onnxruntime-gpu` phục vụ cả CPU và CUDA.
+`requirements.txt` khóa stack ONNX Runtime GPU/CUDA/cuDNN đã dùng cho các
+benchmark. Cài project ở editable mode cùng pytest, Ruff và build tools bằng
+extra dev. Chạy `.venv/bin/python -m pip check` để kiểm tra dependency consistency.
+
+### CPU-only environment
+
+Nếu không dùng CUDA, tạo một venv riêng và cài CPU extra:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[cpu,dev]"
+```
+
+Chỉ cài một distribution ONNX Runtime: chọn extra `cpu` hoặc `gpu`, không cài cả
+hai trong cùng một môi trường. Với GPU extra có thể dùng
+`pip install -e ".[gpu,dev]"` thay cho cặp lệnh GPU ở trên.
+
+### Model and input assets
+
+Khi chạy từ source checkout, project tự tìm thư mục gốc có cả `models/` và
+`inputs/`. Với package cài đặt thông thường, để assets bên ngoài wheel và chỉ rõ
+thư mục chứa chúng bằng `--root /path/to/project-assets` hoặc biến môi trường
+`EDGE_SCHEDULER_ROOT=/path/to/project-assets`. Báo cáo có thể trỏ đến thư mục log
+riêng bằng `--logs-dir`.
+
 GPU backend gọi `onnxruntime.preload_dlls()` để tìm CUDA/cuDNN trong NVIDIA
 site packages. Có thể cấu hình `LD_LIBRARY_PATH` theo T02 nếu môi trường riêng yêu cầu.
 Không thay NVIDIA driver hoặc các phiên bản CUDA chỉ dựa trên số CUDA hiển thị bởi `nvidia-smi`.
+
+### CUDA precision và hiệu chuẩn T11/T13
+
+- Mặc định CUDA dùng `use_tf32=0` và `cudnn_conv_algo_search=EXHAUSTIVE`.
+  T06 giữ phép kiểm định chặt `rtol=1e-4, atol=1e-4`, không tự nới ngưỡng.
+- Stack đã kiểm chứng: Python 3.10, ONNX Runtime GPU 1.23.2, CUDA Runtime
+  12.8.90, cuBLAS 12.8.4.1, cuDNN 9.10.2.21. Các CUDA wheels còn lại được
+  khóa trong `requirements.txt`; không cài thêm ONNX Runtime thứ hai.
+- CUDA 12.9/cuDNN 9.27 với ORT 1.23.2 từng làm ResNet50 không đạt strict
+  parity khi dùng EXHAUSTIVE/HEURISTIC. DEFAULT đạt sai số nhưng phát nhiều
+  cảnh báo convolution fallback và chậm hơn trong phép đo chẩn đoán. Vì vậy
+  stack này không được chọn làm baseline hiện tại.
+- Trace riêng để chứng minh compute CUDA, không suy từ danh sách provider.
+- T11 lưu precision, thuật toán cuDNN và phiên bản runtime packages; T13 từ
+  chối profile nếu môi trường hoặc chế độ precision không trùng pipeline.
+- Có thể bật TF32 bằng `--cuda-tf32` ở cả pipeline và profiling. Đây là một
+  cấu hình hiệu năng riêng; tuyệt đối không trộn số liệu TF32 bật/tắt.
+- `config.json` và T11 `profile.json` ghi `cuda_tf32`, thuật toán cuDNN và
+  toàn bộ runtime package versions. T13 từ chối profile cũ hoặc profile tạo
+  bởi môi trường/precision khác; phải hiệu chuẩn lại trước khi dùng.
+- Trước benchmark, khóa Python/CUDA/cuDNN, cùng input, manifest, seed, warmup
+  và chế độ precision. Smoke test không đủ để kết luận tốc độ.
 
 ## Running
 
@@ -196,11 +252,12 @@ PYTHONPATH=src .venv/bin/python -m edge_scheduler.main --help
 ```
 
 `--jobs` là tổng job trong một batch; model được chọn luân phiên từ `--models`.
-Các policy hỗ trợ là `cpu-only`, `gpu-only`, `round-robin`. Controller hiện
-prepare **cả CPU và GPU** ở mọi policy, vì vậy CPU-only vẫn yêu cầu GPU khởi
-tạo được và vẫn có thể chiếm VRAM. `--no-gpu-telemetry` chỉ tắt NVML, không tắt
-GPU inference hoặc cho phép fallback. Nếu có `CUDA_VISIBLE_DEVICES`, cần chỉ
-rõ `--gpu-uuid` cho NVML hoặc tắt GPU telemetry.
+Các policy hỗ trợ là `cpu-only`, `gpu-only`, `round-robin`, `resource-aware`.
+Resource-aware cần `--service-profile` từ T11 với cùng `cuda_tf32`.
+Controller chỉ prepare thiết bị mà policy yêu cầu: CPU-only không nạp model GPU,
+GPU-only không nạp model CPU; Round Robin và Resource-aware prepare cả hai.
+`--no-gpu-telemetry` chỉ tắt NVML, không tắt GPU inference hoặc cho phép fallback.
+Nếu có `CUDA_VISIBLE_DEVICES`, cần chỉ rõ `--gpu-uuid` cho NVML hoặc tắt GPU telemetry.
 
 Mỗi lượt tạo `logs/pipeline/<run_id>/` với:
 
@@ -211,9 +268,12 @@ Mỗi lượt tạo `logs/pipeline/<run_id>/` với:
 - `summary.json`: accepted/completed/failed, job chưa kết thúc, đối soát, phân bố thiết bị, mean/P50/P95/P99 theo ms, throughput và diagnostics sau cleanup.
 - `profiles/` nếu bật `--profile`: trace của hai model/device; GPU phải có compute CUDA. Trace gồm warm-up và có overhead, kể cả GPU warm-up ở policy CPU-only.
 
-T10 collector nhận `record/flush/close`; writer có queue giới hạn, không ghi đĩa
-trong controller/worker. Queue đầy hoặc writer lỗi được công khai và làm lượt
-chạy thất bại; job đã nhận vẫn được drain. Summary đối chiếu collector với
+T10 collector nhận `record/flush/close`; writer có queue giới hạn, controller không
+ghi đĩa trực tiếp. Khi queue đầy, record chờ tối đa 250 ms để writer giải phóng slot;
+quá hạn sẽ báo lỗi thay vì block vô hạn hoặc âm thầm bỏ log. flush/close đồng bộ
+cả hai file bằng fsync; lỗi ghi hoặc đồng bộ được công khai và làm lượt chạy thất
+bại, job đã nhận vẫn được drain. Đã stress 9.000 Job / 36.000 event vượt queue
+32.768: không mất event, đủ 9.000 dòng CSV. Summary đối chiếu collector với
 controller. Scheduler overhead đo snapshot + chọn thiết bị + enqueue, loại chi
 phí ghi sự kiện; không đồng nhất với dispatch waiting time.
 
@@ -235,9 +295,9 @@ process. Khi drain timeout, main ghi checkpoint job chưa hoàn thành vào
 `summary.json` rồi tiếp tục thử đóng; không đóng session đang infer. Native call
 bị treo có thể khiến cleanup tiếp tục chờ, do controller dùng worker thread.
 
-Đây là pipeline demo tích hợp và thống kê cuối lượt, chưa phải generator/replay
-low/medium/high/burst hoặc benchmark bốn scheduler. Resource-aware chưa được
-bật trong CLI. T10 đã có collector sự kiện, thống kê và scheduler overhead.
+Pipeline đã có replay low/medium/high/burst và Resource-aware CLI. Cả bốn
+policy có thể chạy cùng manifest; smoke test không thay cho benchmark thống kê
+T15. T10 thu sự kiện, thống kê và scheduler overhead.
 
 ### T11: model/device profiling
 
@@ -275,6 +335,34 @@ session đã nạp khi dùng trong pipeline, tránh cộng lại bộ nhớ thư
 `logs/pipeline/latest.json`, `logs/profiling/latest.json` và `logs/latest.json`
 lưu đường dẫn/trạng thái lượt gần nhất. Output tùy chỉnh qua `ARGS="--output-dir ..."`
 có pointer trong thư mục riêng; chọn lượt đó bằng `RUN=...`.
+
+### T15/T16: benchmark bốn scheduler trên cùng workload
+
+Dùng profile T11 mới **đã pass**, không bật ORT trace khi đo tốc độ. Bộ chạy
+sinh một manifest cố định cho từng mức tải, phát lại manifest cho tất cả
+policy/lượt lặp, đảo thứ tự policy có seed và đối chiếu số job sau mỗi run.
+
+```bash
+PYTHONPATH=src .venv/bin/python scripts/t15_benchmark.py \
+  --profile logs/profiling/<profiling_run_id>/profile.json \
+  --jobs 48 --repeats 3 --warmup 5
+```
+
+Mặc định **48 lượt**: CPU-only, GPU-only, Round Robin và Resource-aware
+nhân với low/medium/high/burst và 3 repeats. Low/medium/high dùng Poisson
+arrival rate bằng 20%/65%/150% tổng throughput ước lượng từ T11,
+không phải throughput đo được; burst gửi 8 job mỗi 0,12 giây.
+Thư mục `logs/benchmark/<run_id>/` chứa `plan.json`, bản copy T11 profile,
+`manifests/`, `run_index.jsonl`, log/summary từng lượt dưới `trials/`,
+`aggregate.json`, `report.md`, và đồ thị PNG. Không sửa log T11 cũ.
+
+Nếu chỉ muốn kiểm tra nhanh toàn bộ luồng, chạy `--jobs 8 --repeats 1`;
+pilot không được xem là benchmark chính thức. Với benchmark lặp, dùng median
+theo từng run và khoảng biến động P95, không giả định Resource-aware luôn tốt
+hơn. Các run dùng một ảnh lặp lại để đo scheduling, không phải độ chính xác
+nhận dạng. Metric VRAM là toàn GPU, có thể chịu ảnh hưởng ứng dụng khác.
+Tài liệu tham khảo: ONNX Runtime Performance Tuning/Profiling và NVIDIA
+TensorRT-RTX Performance Benchmarking.
 
 Chạy T06 độc lập, không cần queue/controller:
 
@@ -435,25 +523,87 @@ chạy mặc định chưa biết, T11/T13 phải xét flag trước khi dùng r
 nhớ được quy riêng cho worker. `ResourceSampleSink.record_resource()` là luồng
 log riêng; `MetricsCollector.record(JobEvent)` không đổi.
 
+## Architecture and learning path
+
+Start with [docs/LEARNING_PATH.md](docs/LEARNING_PATH.md) for a guided introduction and study order. Then use [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module responsibilities, runtime flow, dependency rules and debugging.
+
 ## Current Status
 
-Đã có T02/T03, hợp đồng T04 và backend T06. MobileNetV2 và ResNet-50 đã chạy
-thực tế trên CPU và CUDA, có trace xác nhận compute và so sánh output. Xem
-[T06_report.md](T06_report.md) để chạy lại và đọc kết quả. Resource Monitor T08
-đã có lấy mẫu nền, snapshot, resource log và kiểm chứng cùng T06; xem
-[T08_report.md](T08_report.md). Queue/controller, WorkerLoop và bốn scheduler
-đã có mã cùng kiểm thử giả lập tuần 2 trong `src/edge_scheduler/runtime/`; xem
-[WEEK2_IMPLEMENTATION_REPORT.md](WEEK2_IMPLEMENTATION_REPORT.md).
-`edge_scheduler.main` đã có kiểm thử tích hợp backend thật và monitor cho
-CPU-only/GPU-only/Round Robin, kèm output và shutdown. Resource-aware vẫn cần
-profile nối vào quyết định và kiểm tra tài nguyên đầy đủ. T10 đã có collector
-ghi sự kiện, live display, scheduler overhead và report PNG/Markdown. T11 đã có
-profiling độc lập, CSV/JSON và profile loader. Generator/replay và benchmark
-so sánh đầy đủ vẫn chưa được triển khai.
-Harness T08 không thay cho benchmark T15.
+**Status: Technical MVP complete.**
 
-Kế hoạch kỹ thuật nằm trong [PLAN.md](PLAN.md); tiến độ hằng ngày được quản lý theo quy ước trên shared Google Sheets project tracker.
+Project đã đi từ backend CPU/CUDA và Job lifecycle đến hệ thống điều phối có bốn
+policy, Resource Monitor, Metrics Collector, workload replay, profiling và
+benchmark. Hai model ONNX được dùng xuyên suốt là MobileNetV2 và ResNet50.
+
+- **T15–T18:** benchmark scheduler, hardware stability, NVML/dmon monitoring và
+  độ tin cậy của event logging; T18 audit 80 runs và 3.840 Jobs.
+- **T19–T21:** phân tích preprocessing/inference, multi-image workload với
+  Oxford-IIIT Pet và Caltech-101, GPU worker pool và worker-aware Resource-aware
+  ETA. Caltech-101 sample vẫn local-only pending rights confirmation.
+- **T22–T28:** dynamic batching pilot, bounded same-model batching, parallel
+  preprocessing, batch-wait tuning, homogeneous per-model arrivals và queue
+  telemetry.
+- **T29–T32:** batch-aware Resource-aware scheduling và queue-aware adaptive
+  batch wait. T30–T32 có 270 benchmark trials được audit độc lập, 20.736 Jobs
+  reconciled và 33.627 resource samples; không có dropped resource samples
+  hoặc audit errors. Adaptive wait vẫn opt-in và không có hard real-time claim.
+- **T33:** integrated Resource-aware + adaptive B4 demo đạt 48/48 Jobs, 0 failed,
+  0 unfinished; CPU/GPU xử lý 12/36 Jobs. Throughput 163,41 Jobs/s và P95
+  end-to-end 291,03 ms trên RTX 5060 Laptop GPU / WSL2.
+
+Full regression baseline for the refactoring branch: 244/244 tests PASS
+(14 Nov 2026). Re-run `compileall`, `pip check` and `git diff --check` after each change. Kết quả trên một máy không chứng minh khả năng tổng
+quát sang Jetson hoặc các GPU khác.
+
+### Acceptance reports and handover
+
+- [T15–T17 acceptance](reports/20261112_T15_T16_T17_ACCEPTANCE.md)
+- [T18 hardware audit](reports/20261112_T18_HARDWARE_AUDIT.md)
+- [T19 diagnostics](reports/20261112_T19_DIAGNOSTICS_AND_LOGGING.md)
+- [T20 multi-image/cache](reports/20261112_T20_MULTI_IMAGE_AND_CACHE.md)
+- [T21 Caltech-101](reports/20261112_T21_CALTECH101_MULTI_IMAGE.md)
+- [T23 bounded batching](reports/20261113_T23_BOUNDED_GPU_BATCHING.md)
+- [T24 preprocessing](reports/20261113_T24_PREPROCESSING_AND_IO_BINDING.md)
+- [T32 adaptive batch-wait acceptance](reports/20261114_T32_ADAPTIVE_BATCHING_ACCEPTANCE.md)
+- [T33 integrated demo](reports/20261114_T33_FINAL_DEMO_ACCEPTANCE.md)
+- [Final course-report draft](reports/FINAL_COURSE_REPORT_DRAFT.md)
+- [Final handover checklist](reports/FINAL_HANDOVER_CHECKLIST.md)
+
+The remaining open tasks are research/deployment extensions: target-application
+arrival trace, CUPTI kernel profiling, formal confidence intervals for selected
+older batch sweeps, GPU-resident preprocessing, sustained power/thermal tests,
+Jetson validation and dataset redistribution-rights confirmation. They are
+not blockers for the current technical MVP. Lecturer/rubric acceptance and
+final report formatting remain separate submission steps.
+
+Kế hoạch kỹ thuật và bằng chứng theo milestone nằm trong [PLAN.md](PLAN.md).
 
 ## Limitations
 
 Thử nghiệm ban đầu dự kiến thực hiện trên laptop/PC có CPU và NVIDIA GPU. Kết quả chưa thể đại diện cho toàn bộ nền tảng Edge AI. Hiệu quả phụ thuộc model, workload, chi phí truyền dữ liệu, phần cứng và sai số ước lượng của scheduler. GPU utilization trong WSL được thu thập nếu môi trường hỗ trợ và không phải điều kiện bắt buộc để nghiệm thu.
+T24 mở rộng kiểm tra trên medium/burst: một GPU worker + 4 preprocessing threads tăng throughput lần lượt 37,6% và 41,3%, P95 giảm 27,6% và 29,4%. Với hai GPU workers, không nên cấp 4 preprocessing threads cho mỗi worker: burst throughput giảm còn 195,68 Job/s. Cấu hình 2 GPU workers + 2 preprocessing threads/worker đạt 241,97 Job/s ở saturated nhưng dùng khoảng 2,91 GB VRAM và CPU P95 180,3%. Dữ liệu: logs/t24_repeats/gpu_workers_preprocess_matrix_aggregate.json.
+T25 đã sweep batch wait 0/1/2/4 ms trên low/medium/burst/saturated (3 repeats mỗi cấu hình, 48/48 runs PASS). Default batch wait giảm từ 2 ms xuống 1 ms; 0 ms vẫn dùng được khi queue đã đủ batch hoặc workload low-rate. Batch size mặc định vẫn là 1. Báo cáo: reports/20261113_T25_BATCH_WAIT_TUNING.md.
+T26 kiểm tra staggered multi-model arrivals (0,5/2/5 ms) với batch wait 0/1/2/4 ms, 5 repeats mỗi cấu hình: 60/60 GPU runs và 2.880/2.880 Jobs PASS. Kết quả không có wait tối ưu cho mọi arrival pattern; giữ mặc định 1 ms vì cân bằng tốt nhất, không bật adaptive wait khi chưa có queue-age/arrival telemetry. Báo cáo: reports/20261113_T26_STAGGERED_ARRIVAL_BATCH_WAIT.md.
+T27 tách luồng homogeneous theo từng model: MobileNetV2/ResNet50, arrival 0,5/2/5 ms. Tổng 76 GPU runs, 1.824/1.824 Jobs PASS. Khi cùng model đến mỗi 0,5 ms, wait 4 ms gom đủ batch-8 ổn định và tăng throughput khoảng 36–37%, giảm P95 khoảng 19%; với 2/5 ms thì không cải thiện batch-size distribution. Giữ global default 1 ms, chỉ cân nhắc adaptive wait theo từng model sau khi có queue-depth/arrival telemetry và trace thật. Báo cáo: reports/20261113_T27_HOMOGENEOUS_MODEL_ARRIVALS.md.
+T28 bổ sung telemetry queue GPU theo model: queue_depth và oldest_age_ms (từ thời điểm dispatch vào GPU queue), ghi vào resources.csv và LiveDisplay. Real GPU saturated smoke 192/192 Jobs PASS; 362 resource samples, quan sát được queue depth từng model và xác nhận queue về 0 khi drain xong. Chưa thay đổi scheduling hay batch wait. Báo cáo: reports/20261113_T28_PER_MODEL_QUEUE_TELEMETRY.md.
+
+T29 tích hợp batch-aware Resource-aware Scheduler, dùng batch-service profile đã hiệu chuẩn và queue/worker telemetry để so sánh CPU singleton với GPU batch. Giữ batch-aware scheduling opt-in, không thay đổi mặc định batch 1. T30 hoàn thành 105/105 lượt benchmark paired trên 7 cấu hình × 5 workload × 3 repeats; audit 8.064 Jobs, 12.296 resource samples, zero dropped samples. T31 bổ sung 90/90 lượt trên 6 cấu hình × 5 workload × 3 repeats; audit 6.912 Jobs, 10.805 resource samples; High/Burst/Saturated được mở rộng 5 repeats và High có thêm 10-repeat analysis.
+
+T32 bổ sung adaptive batch wait theo từng model: EMA inter-arrival, cùng-model queue depth, predicted fill time và tuổi Job đầu tiên; policy chỉ chờ khi batch đầy có khả năng hình thành trong giới hạn 1 ms. Mặc định fixed-wait vẫn được giữ; adaptive là tùy chọn. 75/75 lượt GPU benchmark PASS trên 5 workload × 3 scheduler × 5 repeats; audit 5.760 Jobs, 1.920 Resource-aware decisions, 10.526 resource samples, 1.956 adaptive-wait decisions và zero dropped samples. So sánh paired với fixed B4 cho thấy median P95 cải thiện ở cả 15 tổ hợp workload/scheduler; chưa tuyên bố ý nghĩa thống kê. Full regression đạt 239/239 tests. Xem reports/20261114_T32_ADAPTIVE_BATCHING_ACCEPTANCE.md.
+
+T33 final integrated demo sử dụng Resource-aware + adaptive B4 trên workload burst hỗn hợp 48 Job: 48/48 completed, 0 failed, CPU/GPU lần lượt xử lý 12/36 Job, 124 resource samples và 192 lifecycle events; không dropped logs. Artifact: logs/t33_final_demo/20261113T191208Z_18803c34/. Xem reports/20261114_T33_FINAL_DEMO_ACCEPTANCE.md và bản thảo báo cáo môn học reports/FINAL_COURSE_REPORT_DRAFT.md.
+
+Lệnh chạy lại demo cuối từ project root:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m edge_scheduler.main \
+  --scheduler resource-aware \
+  --service-profile logs/profiling/20261112T131955Z_d108e3aa/profile.json \
+  --batch-service-profile logs/profiles/t31_batch4_service_profile.json \
+  --gpu-workers 1 --gpu-batch-size 4 --gpu-batch-wait-ms 1 \
+  --adaptive-gpu-batch-wait --gpu-preprocess-workers 4 \
+  --manifest logs/workloads/t23_mixed_burst_48.json \
+  --output-dir logs/t33_final_demo --warmup 5 \
+  --monitor-interval 0.05 --max-sample-age 1 \
+  --timeout 180 --shutdown-timeout 180 --require-gpu-metrics
+```

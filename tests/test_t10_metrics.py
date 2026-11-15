@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from threading import Event
 import unittest
 from unittest.mock import patch
@@ -94,7 +95,77 @@ class CollectorTest(unittest.TestCase):
             self.collector.close()
         self.assertFalse(self.collector.stats["running"])
 
-    def test_queue_full_fails_without_blocking_controller(self):
+    def test_batch_writer_keeps_up_with_burst_beyond_queue_capacity(self):
+        jobs = 9000
+        for index in range(jobs):
+            job_id = f"burst-{index}"
+            base = float(index * 10 + 1)
+            self.emit(EventKind.ACCEPTED, base, job_id, input_ref="input.jpg")
+            self.emit(EventKind.DISPATCHED, base + 1, job_id, device=Device.CPU,
+                      input_ref="input.jpg", scheduler_overhead_s=0.001)
+            self.emit(EventKind.STARTED, base + 2, job_id, device=Device.CPU,
+                      input_ref="input.jpg", scheduler_overhead_s=0.001)
+            self.emit(EventKind.COMPLETED, base + 3, job_id, device=Device.CPU,
+                      input_ref="input.jpg", top1_class=4, scheduler_overhead_s=0.001)
+        self.collector.flush()
+        stats = self.collector.stats
+        self.assertEqual(stats["written_events"], jobs * 4)
+        self.assertEqual(stats["dropped_events"], 0)
+        self.assertEqual(len((self.directory / "events.jsonl").read_text().splitlines()), jobs * 4)
+        with (self.directory / "jobs.csv").open() as stream:
+            self.assertEqual(len(list(csv.DictReader(stream))), jobs)
+
+    def test_concurrent_producers_preserve_each_job_lifecycle(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def emit_job(index):
+            job_id = f"concurrent-{index}"
+            base = float(index * 10 + 1)
+            self.emit(EventKind.ACCEPTED, base, job_id, input_ref="input.jpg")
+            self.emit(EventKind.DISPATCHED, base + 1, job_id, device=Device.CPU,
+                      input_ref="input.jpg")
+            self.emit(EventKind.STARTED, base + 2, job_id, device=Device.CPU,
+                      input_ref="input.jpg")
+            self.emit(EventKind.COMPLETED, base + 3, job_id, device=Device.CPU,
+                      input_ref="input.jpg", top1_class=4)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(emit_job, range(500)))
+        self.collector.flush()
+        events = [json.loads(line) for line in (self.directory / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(len(events), 2000)
+        self.assertEqual(self.collector.stats["written_events"], 2000)
+        self.assertEqual(self.collector.stats["dropped_events"], 0)
+        by_job = {}
+        for event in events:
+            by_job.setdefault(event["job_id"], []).append(event["kind"])
+        self.assertEqual(len(by_job), 500)
+        self.assertTrue(all(kinds == ["ACCEPTED", "DISPATCHED", "STARTED", "COMPLETED"]
+                            for kinds in by_job.values()))
+
+    def test_flush_and_close_fsync_both_streams(self):
+        import os
+        self.success()
+        with patch("edge_scheduler.runtime.metrics_collector.os.fsync", wraps=os.fsync) as sync:
+            self.collector.flush()
+            self.collector.close()
+        self.assertGreaterEqual(sync.call_count, 4)
+        self.assertFalse(self.collector.stats["running"])
+
+    def test_fsync_failure_is_reported_and_writer_stops(self):
+        other = self.directory / "fsync-failure"
+        other.mkdir()
+        collector = MetricsCollector(other)
+        with patch("edge_scheduler.runtime.metrics_collector.os.fsync",
+                   side_effect=OSError("disk sync failed")):
+            collector.record(JobEvent(EventKind.ACCEPTED, "sync", "mobilenetv2", 1))
+            with self.assertRaisesRegex(RuntimeError, "disk sync failed"):
+                collector.flush()
+            with self.assertRaisesRegex(RuntimeError, "disk sync failed"):
+                collector.close()
+        self.assertFalse(collector.stats["running"])
+
+    def test_queue_full_uses_bounded_backpressure_then_reports_overflow(self):
         gate = Event()
         original = MetricsCollector._run
         def blocked(collector):
@@ -103,15 +174,17 @@ class CollectorTest(unittest.TestCase):
         other = self.directory / "bounded"
         other.mkdir()
         with patch.object(MetricsCollector, "_run", blocked):
-            collector = MetricsCollector(other, capacity=1)
+            collector = MetricsCollector(other, capacity=1, backpressure_timeout_s=0.01)
         try:
             collector.record(JobEvent(EventKind.ACCEPTED, "id", "mobilenetv2", 1))
-            with self.assertRaisesRegex(RuntimeError, "queue full"):
+            started = time.perf_counter()
+            with self.assertRaisesRegex(RuntimeError, "bounded backpressure"):
                 collector.record(JobEvent(EventKind.DISPATCHED, "id", "mobilenetv2", 2, Device.CPU))
+            self.assertLess(time.perf_counter() - started, 0.5)
             self.assertEqual(collector.stats["dropped_events"], 1)
         finally:
             gate.set()
-            with self.assertRaisesRegex(RuntimeError, "queue full"):
+            with self.assertRaisesRegex(RuntimeError, "bounded backpressure"):
                 collector.close()
         self.assertFalse(collector.stats["running"])
 

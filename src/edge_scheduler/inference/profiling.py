@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 from datetime import datetime, timezone
-from importlib.metadata import version
 import json
 import math
 import os
@@ -15,13 +15,15 @@ import subprocess
 import sys
 import time
 
-from ..artifacts import mark_latest, new_run
+from ..artifacts import mark_latest, new_run, runtime_packages
+from .precision import CUDA_CUDNN_CONV_ALGO_SEARCH
 from ..monitoring.monitoring_models import MEMORY_UNIT
-from .model_registry import MODEL_REGISTRY, PROJECT_ROOT
+from .model_registry import MODEL_REGISTRY, PROJECT_ROOT, repository_file
 from ..runtime.run_results import distribution, summarize_resources, write_json
 
 
 def positive_int(value):
+    """Parse a positive integer for an argparse option."""
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("must be >= 1")
@@ -29,6 +31,7 @@ def positive_int(value):
 
 
 def positive_seconds(value):
+    """Parse a finite positive duration in seconds for an argparse option."""
     number = float(value)
     if not math.isfinite(number) or number <= 0:
         raise argparse.ArgumentTypeError("must be finite and > 0")
@@ -36,6 +39,7 @@ def positive_seconds(value):
 
 
 def write_csv(path, rows, fields):
+    """Write rows with a stable, explicit CSV column order."""
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -43,6 +47,7 @@ def write_csv(path, rows, fields):
 
 
 def fresh_sample(monitor, timeout=10.0):
+    """Wait for a new non-stale resource sample or raise a diagnostic error."""
     previous = monitor.read_sample().sequence
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -55,12 +60,53 @@ def fresh_sample(monitor, timeout=10.0):
     raise TimeoutError("no fresh resource sample")
 
 
+
+def sha256_file(path: Path) -> str:
+    """Hash a file in bounded chunks without loading model assets into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def artifact_fingerprint(root: Path, reference: str) -> dict:
+    """Describe an external model/input asset without bundling it into the wheel."""
+    try:
+        path = repository_file(root, reference)
+        return {"reference": reference, "sha256": sha256_file(path),
+                "size_bytes": path.stat().st_size, "error": None}
+    except (OSError, ValueError) as exc:
+        return {"reference": reference, "sha256": None, "size_bytes": None,
+                "error": f"{type(exc).__name__}: {exc}"}
+
+
+def artifact_provenance(root: Path, input_ref: str, models: list[str]) -> dict:
+    """Fingerprint the exact input image and ONNX model files used by calibration."""
+    return {
+        "input": artifact_fingerprint(root, input_ref),
+        "models": {
+            model: artifact_fingerprint(root, MODEL_REGISTRY[model].filename)
+            for model in models
+        },
+    }
+
+
+def worker_environment() -> dict[str, str]:
+    """Preserve the imported package path when launching isolated profiling trials."""
+    package_parent = str(Path(__file__).resolve().parents[2])
+    existing = os.environ.get("PYTHONPATH")
+    pythonpath = os.pathsep.join((package_parent, existing)) if existing else package_parent
+    return dict(os.environ, PYTHONPATH=pythonpath)
+
+
 def run_trial(config: dict, directory: Path) -> int:
     # Called only by a fresh subprocess: one selected model and one device.
+    """Run one isolated model/device calibration trial in a worker subprocess."""
     from .cpu_backend import CPUBackend
     from .gpu_backend import GPUBackend
     from .verification import summarize_profile
-    from ..main import Phase
+    from ..runtime.phase import Phase
     from ..monitoring.gpu_probe import GPUProbe
     from ..monitoring.resource_log import ResourceCSVLogger
     from ..monitoring.resource_monitor import ResourceMonitor
@@ -69,12 +115,15 @@ def run_trial(config: dict, directory: Path) -> int:
     result = {"model_id": model, "device": device, "repeat": config["repeat"],
               "status": "running", "errors": [], "memory_unit": MEMORY_UNIT}
     phase = Phase()
-    logger = ResourceCSVLogger(directory / "resources.csv")
-    monitor = ResourceMonitor(interval_s=config["interval"], sink=logger, phase_provider=phase.get,
-                              gpu_probe=GPUProbe(enabled=device == "gpu" and not config["no_gpu_telemetry"],
-                                                 device_index=config["gpu_index"], device_uuid=config["gpu_uuid"]))
-    backend = None
+    logger = monitor = gpu_probe = backend = None
     try:
+        logger = ResourceCSVLogger(directory / "resources.csv")
+        gpu_probe = GPUProbe(
+            enabled=device == "gpu" and not config["no_gpu_telemetry"],
+            device_index=config["gpu_index"], device_uuid=config["gpu_uuid"])
+        monitor = ResourceMonitor(
+            interval_s=config["interval"], sink=logger, phase_provider=phase.get,
+            gpu_probe=gpu_probe)
         phase.set("baseline")
         monitor.start()
         if not monitor.wait_for_sample(10):
@@ -87,6 +136,8 @@ def run_trial(config: dict, directory: Path) -> int:
         backend_type = CPUBackend if device == "cpu" else GPUBackend
         backend = backend_type(root=config["root"], model_ids=(model,), warmup_runs=config["warmup"],
                                intra_op_num_threads=config["threads"], device_id=config["device_id"],
+                               use_tf32=config["cuda_tf32"],
+                               cudnn_conv_algo_search=config["cuda_cudnn_conv_algo_search"],
                                profile_dir=directory / "traces" if config["verify_cuda"] else None)
         phase.set("prepare_warmup")
         started = time.monotonic()
@@ -123,12 +174,22 @@ def run_trial(config: dict, directory: Path) -> int:
         result["errors"].append(f"{type(exc).__name__}: {exc}")
     finally:
         phase.set("shutdown")
-        for component in (backend, monitor, logger):
+        for component in (backend, monitor):
             if component is not None:
                 try:
                     component.close()
                 except Exception as exc:
                     result["errors"].append(f"cleanup {type(exc).__name__}: {exc}")
+        if monitor is None and gpu_probe is not None:
+            try:
+                gpu_probe.close()
+            except Exception as exc:
+                result["errors"].append(f"cleanup {type(exc).__name__}: {exc}")
+        if logger is not None:
+            try:
+                logger.close()
+            except Exception as exc:
+                result["errors"].append(f"cleanup {type(exc).__name__}: {exc}")
         if backend is not None and config["verify_cuda"]:
             try:
                 result["traces"] = {name: summarize_profile(path) for name, path in backend.profile_paths.items()}
@@ -136,11 +197,21 @@ def run_trial(config: dict, directory: Path) -> int:
                     raise RuntimeError("CUDA compute trace not verified")
             except Exception as exc:
                 result["errors"].append(str(exc))
-        result["monitor"], result["logger"] = monitor.diagnostics, logger.stats
-        result["resource_metadata"] = {"system": monitor.system_probe.metadata, "gpu": monitor.gpu_probe.metadata}
-        result["resources"] = summarize_resources(directory / "resources.csv")
-        if any((monitor.diagnostics["sampler_error"], monitor.diagnostics["sink_error"],
-                logger.stats["error"], logger.stats["dropped_samples"])):
+        monitor_diagnostics = (monitor.diagnostics if monitor is not None else {
+            "running": False, "sampler_error": "monitor_not_created", "sink_error": None})
+        logger_stats = (logger.stats if logger is not None else {
+            "running": False, "error": "logger_not_created", "dropped_samples": 0})
+        result["monitor"], result["logger"] = monitor_diagnostics, logger_stats
+        result["resource_metadata"] = (
+            {"system": monitor.system_probe.metadata, "gpu": monitor.gpu_probe.metadata}
+            if monitor is not None else {})
+        try:
+            result["resources"] = summarize_resources(directory / "resources.csv")
+        except Exception as exc:
+            result["resources"] = {"metrics": {}}
+            result["errors"].append(f"resource summary {type(exc).__name__}: {exc}")
+        if any((monitor_diagnostics.get("sampler_error"), monitor_diagnostics.get("sink_error"),
+                logger_stats.get("error"), logger_stats.get("dropped_samples"))):
             result["errors"].append("resource logging failed or dropped samples")
         if not result["resources"]["metrics"].get("process_rss_mb", {}).get("valid_samples"):
             result["errors"].append("no valid process RSS samples")
@@ -155,6 +226,7 @@ MEASUREMENT_FIELDS = ("model_id", "device", "repeat", "iteration", "start_time_s
 
 
 def aggregate(directory: Path, config: dict, status: str, errors: list[str]) -> dict:
+    """Merge trial artifacts and calculate model/device calibration summaries."""
     measurements, resources, trials = [], [], []
     resource_fields = None
     for trial_dir in sorted((directory / "trials").iterdir()):
@@ -213,7 +285,10 @@ def aggregate(directory: Path, config: dict, status: str, errors: list[str]) -> 
               "memory_unit": config["memory_unit"],
               "status": status, "errors": errors, "profiles": rows, "trials": trials,
               "timing_scope": config["timing_scope"], "memory_scope": config["memory_scope"],
-              "trace_enabled": config["verify_cuda"]}
+              "trace_enabled": config["verify_cuda"], "cuda_tf32": config["cuda_tf32"],
+              "cuda_cudnn_conv_algo_search": config["cuda_cudnn_conv_algo_search"],
+              "packages": config["packages"],
+              "artifacts": config.get("artifacts", {})}
     write_json(directory / "profile.json", {key: value for key, value in report.items() if key != "trials"})
     write_json(directory / "summary.json", report)
     mark_latest(directory, "profiling", status)
@@ -221,6 +296,7 @@ def aggregate(directory: Path, config: dict, status: str, errors: list[str]) -> 
 
 
 def main(argv=None):
+    """Run the profiling CLI, launch isolated trials and write the calibration report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "gpu", "both"), default="both")
     parser.add_argument("--models", nargs="+", choices=tuple(MODEL_REGISTRY), default=list(MODEL_REGISTRY))
@@ -231,6 +307,7 @@ def main(argv=None):
     parser.add_argument("--interval", type=positive_seconds, default=0.2)
     parser.add_argument("--trial-timeout", type=positive_seconds, default=300)
     parser.add_argument("--device-id", type=int, default=0)
+    parser.add_argument("--cuda-tf32", action="store_true", help="allow TF32 math for GPU profiling; default is off")
     parser.add_argument("--gpu-index", type=int, default=0)
     parser.add_argument("--gpu-uuid")
     parser.add_argument("--no-gpu-telemetry", action="store_true")
@@ -259,8 +336,10 @@ def main(argv=None):
                   timing_scope="image load + preprocessing + synchronous ONNX run + validation; excludes prepare/warmup, sampling waits and file I/O",
                   memory_scope="one model/device per fresh process; RSS whole process; VRAM whole GPU; baseline deltas are signed estimates; maxima are sampled observations, not absolute peaks",
                   memory_unit=MEMORY_UNIT, clock="time.monotonic", python=sys.version, platform=platform.platform(),
+                  cuda_cudnn_conv_algo_search=CUDA_CUDNN_CONV_ALGO_SEARCH,
                   cpu=platform.processor(), logical_cpus=os.cpu_count(), batch_size=1,
-                  packages={name: version(name) for name in ("numpy", "onnxruntime-gpu", "psutil", "nvidia-ml-py")})
+                  packages=runtime_packages())
+    config["artifacts"] = artifact_provenance(args.root, args.input, args.models)
     directory = new_run(args.output_dir)
     config["run_id"] = directory.name
     write_json(directory / "config.json", config)
@@ -281,7 +360,7 @@ def main(argv=None):
                 result = subprocess.run([sys.executable, "-m", "edge_scheduler.inference.profiling",
                                          "--worker-config", str(trial_dir / "config.json")],
                                         capture_output=True, text=True, timeout=args.trial_timeout,
-                                        env=dict(os.environ, PYTHONPATH=str(PROJECT_ROOT / "src")))
+                                        env=worker_environment())
                 if result.returncode:
                     status = "failed"
                     detail = result.stderr.strip() or result.stdout.strip()

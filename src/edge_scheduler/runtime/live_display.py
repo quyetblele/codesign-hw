@@ -31,6 +31,10 @@ class LiveDisplay:
         stats = self.collector.snapshot(self.window_s)
         sample = self.monitor.read_sample()
         queues = sample.queue_lengths
+        model_queues = " ".join(
+            f"{model_id}:q={stats['queue_depth']} oldest={number(stats['oldest_age_ms'], 'ms')}"
+            for model_id, stats in sorted(sample.model_queue_stats.items())
+        )
         workers = " | ".join(
             f"{device.value.upper()}: " + ("unavailable" if not state.available else
             f"running {state.running_model_id}" if state.running_model_id else "idle")
@@ -41,6 +45,7 @@ class LiveDisplay:
             f"T10 | {self.policy} | {self.phase.get()} | elapsed {stats['elapsed_s']:.1f}s",
             f"Jobs accepted={stats['accepted']} completed={stats['completed']} failed={stats['failed']} unfinished={stats['unfinished']}",
             "Queues " + " ".join(f"{name}={queues.get(name, '—')}" for name in ("incoming", "cpu", "gpu")),
+            ("Model GPU queues " + model_queues) if model_queues else "Model GPU queues —",
             workers,
             f"Recent {self.window_s:g}s (n={stats['recent_samples']}): {number(stats['recent_throughput'], ' jobs/s')} | P50={number(latency['p50'], ' ms')} P95={number(latency['p95'], ' ms')}",
             f"CPU={number(values['cpu_load_pct'], '%')} RSS={number(values['process_rss_mb'], ' ' + MEMORY_UNIT)} RAM available={number(values['ram_free_mb'], ' ' + MEMORY_UNIT)}",

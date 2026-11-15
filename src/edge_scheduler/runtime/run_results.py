@@ -48,6 +48,8 @@ def job_row(job: Job) -> dict:
         if job.status is JobStatus.COMPLETED else None,
         "error": job.error,
         "scheduler_overhead_s": job.scheduler_overhead_s,
+        "batch_collect_wait_s": job.batch_collect_wait_s,
+        "batch_size": job.batch_size,
     }
 
 
@@ -70,7 +72,8 @@ def summarize_rows(rows: list[dict], accepted: int, terminal: int) -> dict:
     if rows and not unfinished:
         elapsed = max(row["finish_time_s"] for row in rows) - min(row["arrival_time_s"] for row in rows)
     metrics = {}
-    for name in ("dispatch_wait_s", "device_wait_s", "total_wait_s", "execution_s", "latency_s"):
+    for name in ("dispatch_wait_s", "device_wait_s", "total_wait_s", "execution_s",
+                 "latency_s", "batch_collect_wait_s"):
         values = [row[name] * 1000 for row in completed if row[name] is not None]
         metrics[name.removesuffix("_s") + "_ms"] = {
             "count": len(values),
@@ -98,6 +101,10 @@ def summarize_rows(rows: list[dict], accepted: int, terminal: int) -> dict:
         "scheduler_overhead_ms": distribution([
             row["scheduler_overhead_s"] * 1000 for row in rows
             if row.get("scheduler_overhead_s") is not None
+        ]),
+        "batch_size_distribution": distribution([
+            float(row["batch_size"]) for row in completed
+            if row.get("batch_size") is not None
         ]),
     }
 

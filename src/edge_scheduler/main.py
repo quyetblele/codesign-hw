@@ -1,28 +1,30 @@
 """Run a finite batch through the controller, real ONNX backends and monitor.
 
 Run from the project root with PYTHONPATH=src python -m edge_scheduler.main.
-Both backends are prepared, including for CPU-only/GPU-only scheduling.
+Only the devices required by the selected scheduler are prepared.
 """
 from __future__ import annotations
 
-import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from importlib.metadata import version
-import math
-import os
 from pathlib import Path
 import platform
 import sys
-from threading import Lock
 import time
 
-from .artifacts import mark_latest, new_run
+from .artifacts import mark_latest, new_run, runtime_packages
+from .cli import (
+    _nonnegative_seconds as _nonnegative_seconds,
+    _positive_integer as _positive_integer,
+    _positive_seconds as _positive_seconds,
+    parse_args,
+)
+from .inference.precision import CUDA_CUDNN_CONV_ALGO_SEARCH
 
 from .core.models import Device, Job
 from .inference.cpu_backend import CPUBackend
 from .inference.gpu_backend import GPUBackend
-from .inference.model_registry import MODEL_REGISTRY, PROJECT_ROOT
+from .inference.model_registry import MODEL_REGISTRY, PROJECT_ROOT as PROJECT_ROOT
 from .inference.verification import summarize_profile
 from .monitoring.gpu_probe import GPUProbe
 from .monitoring.monitoring_models import MEMORY_UNIT, WorkerRegistry
@@ -30,31 +32,26 @@ from .monitoring.resource_log import ResourceCSVLogger
 from .monitoring.resource_monitor import ResourceMonitor
 from .runtime.backend_adapter import MonitoredBackend
 from .runtime.controller import Controller
+from .runtime.live_display import LiveDisplay
+from .runtime.metrics_collector import MetricsCollector
+from .runtime.phase import Phase
 from .runtime.run_results import summarize_jobs, summarize_resources, write_job_csv, write_json
-from .runtime.schedulers import CpuOnlyScheduler, GpuOnlyScheduler, RoundRobinScheduler, ResourceAwareScheduler, ServiceTimeProfile
+from .runtime.schedulers import (
+    BatchServiceTimeProfile,
+    CpuOnlyScheduler,
+    GpuOnlyScheduler,
+    ResourceAwareScheduler,
+    RoundRobinScheduler,
+    ServiceTimeProfile,
+)
 from .workload.generator import generate_workload
 from .workload.manifest import WorkloadManifest
-from .workload.replay import replay_workload, write_replay_csv, summarize_replay
-from .runtime.metrics_collector import MetricsCollector
-from .runtime.live_display import LiveDisplay
-
-
-class Phase:
-    def __init__(self):
-        self._value = "initializing"
-        self._lock = Lock()
-
-    def set(self, value: str) -> None:
-        with self._lock:
-            self._value = value
-
-    def get(self) -> str:
-        with self._lock:
-            return self._value
+from .workload.replay import replay_workload, summarize_replay, write_replay_csv
 
 
 @dataclass
 class Pipeline:
+    """Runtime components owned by one pipeline execution."""
     controller: Controller
     monitor: ResourceMonitor
     logger: ResourceCSVLogger
@@ -62,128 +59,160 @@ class Pipeline:
     phase: Phase
     collector: MetricsCollector
     display: LiveDisplay | None = None
-
-
-def _positive_integer(value: str) -> int:
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be >= 1")
-    return number
-
-
-def _positive_seconds(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number) or number <= 0:
-        raise argparse.ArgumentTypeError("must be finite and > 0")
-    return number
-
-
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scheduler", choices=("cpu-only", "gpu-only", "round-robin", "resource-aware"),
-                        default="round-robin")
-    parser.add_argument("--service-profile", type=Path, default=None, help="T11 profile.json for resource-aware")
-    parser.add_argument("--jobs", type=_positive_integer, default=20, help="total jobs in one workload")
-    parser.add_argument("--workload-pattern", choices=("batch", "low", "medium", "high", "burst"), default="batch")
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--manifest", type=Path, default=None, help="replay an existing workload.json")
-    parser.add_argument("--rate", type=_positive_seconds, default=None, help="Poisson arrival rate (jobs/second)")
-    parser.add_argument("--burst-size", type=_positive_integer, default=5)
-    parser.add_argument("--burst-gap", type=_positive_seconds, default=0.25)
-    parser.add_argument("--models", nargs="+", choices=tuple(MODEL_REGISTRY), default=list(MODEL_REGISTRY))
-    parser.add_argument("--input", default="inputs/test.jpg", help="image path relative to project root")
-    parser.add_argument("--root", type=Path, default=PROJECT_ROOT)
-    parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "logs" / "pipeline")
-    parser.add_argument("--warmup", type=_positive_integer, default=5)
-    parser.add_argument("--threads", type=_positive_integer, default=2, help="ORT intra-op threads/session")
-    parser.add_argument("--monitor-interval", type=_positive_seconds, default=0.2)
-    parser.add_argument("--max-sample-age", type=_positive_seconds, default=1.0)
-    parser.add_argument("--timeout", type=_positive_seconds, default=60.0, help="workload wait timeout")
-    parser.add_argument("--shutdown-timeout", type=_positive_seconds, default=60.0,
-                        help="timeout per drain attempt; timed-out cleanup is retried without cancelling inference")
-    parser.add_argument("--device-id", type=int, default=0, help="CUDA device ordinal")
-    parser.add_argument("--gpu-index", type=int, default=0, help="NVML device index")
-    parser.add_argument("--gpu-uuid", help="explicit NVML UUID, overriding GPU index")
-    parser.add_argument("--no-gpu-telemetry", action="store_true", help="disable NVML only; GPU inference is still required")
-    parser.add_argument("--require-gpu-metrics", action="store_true", help="require VRAM telemetry; utilization remains optional")
-    parser.add_argument("--profile", action="store_true", help="save ORT traces and require CUDA compute for both models")
-    parser.add_argument("--window", type=_positive_seconds, default=5.0, help="recent successful-completion window, seconds")
-    parser.add_argument("--update", type=_positive_seconds, default=1.0, help="display refresh interval, seconds")
-    parser.add_argument("--live", action="store_true", help="show T10 metrics; plain log lines when redirected")
-    args = parser.parse_args(argv)
-    if args.device_id < 0 or args.gpu_index < 0:
-        parser.error("device-id and gpu-index must be >= 0")
-    if not args.input.strip() or Path(args.input).is_absolute():
-        parser.error("input must be a non-empty project-relative path")
-    if args.no_gpu_telemetry and args.require_gpu_metrics:
-        parser.error("no-gpu-telemetry conflicts with require-gpu-metrics")
-    if os.environ.get("CUDA_VISIBLE_DEVICES") and not args.no_gpu_telemetry and not args.gpu_uuid:
-        parser.error("set --gpu-uuid to map NVML to CUDA_VISIBLE_DEVICES, or disable GPU telemetry")
-    args.root = args.root.resolve()
-    args.output_dir = args.output_dir.resolve()
-    if args.scheduler == "resource-aware" and args.service_profile is None:
-        parser.error("--service-profile is required for resource-aware")
-    return args
+    backend_pools: dict[Device, tuple[MonitoredBackend, ...]] | None = None
 
 
 def create_run_directory(args) -> Path:
+    """Create a run directory and persist its initial environment/configuration."""
     directory = new_run(args.output_dir)
     config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     config.update(run_id=directory.name, run_type="pipeline", schema_version=2,
                   started_at=datetime.now(timezone.utc).isoformat(),
                   workload="versioned manifest, deadline-based replay",
-                  prepared_devices=[device.value for device in Device], clock="time.monotonic",
+                  prepared_devices=([Device.CPU.value] if args.scheduler == "cpu-only" else
+                                    [Device.GPU.value] if args.scheduler == "gpu-only" else
+                                    [device.value for device in Device]), clock="time.monotonic",
                   memory_unit=MEMORY_UNIT, resource_scope="OS-visible CPU/RAM; whole-process RSS; whole selected GPU",
                   timing_scope="job timestamps exclude prepare/warmup; execution includes preprocessing, transfer and validation",
                   python=sys.version, platform=platform.platform(),
-                  packages={name: version(name) for name in ("numpy", "onnxruntime-gpu", "psutil", "nvidia-ml-py")})
+                  cuda_cudnn_conv_algo_search=CUDA_CUDNN_CONV_ALGO_SEARCH,
+                  packages=runtime_packages())
     write_json(directory / "config.json", config)
     mark_latest(directory, "pipeline", "running")
     return directory
 
 
 def build_pipeline(args, directory: Path) -> Pipeline:
+    """Construct backends, scheduler, controller and monitoring components."""
     registry, phase = WorkerRegistry(), Phase()
     options = {"root": args.root, "warmup_runs": args.warmup,
                "intra_op_num_threads": args.threads, "device_id": args.device_id,
-               "profile_dir": directory / "profiles" if args.profile else None}
-    backends = {device: MonitoredBackend(cls(**options), registry)
-                for device, cls in ((Device.CPU, CPUBackend), (Device.GPU, GPUBackend))}
+               "profile_dir": directory / "profiles" if args.profile else None,
+               "use_tf32": args.cuda_tf32,
+               "cudnn_conv_algo_search": CUDA_CUDNN_CONV_ALGO_SEARCH}
+    gpu_options = {
+        **options,
+        "batch_warmup_size": args.gpu_batch_size,
+        "preprocess_workers": args.gpu_preprocess_workers,
+    }
+    backend_pools = {
+        Device.CPU: (MonitoredBackend(CPUBackend(**options), registry, "cpu-0"),),
+        Device.GPU: tuple(
+            MonitoredBackend(GPUBackend(**gpu_options), registry, f"gpu-{index}")
+            for index in range(args.gpu_workers)
+        ),
+    }
+    backends = {device: members[0] for device, members in backend_pools.items()}
     policies = {"cpu-only": CpuOnlyScheduler, "gpu-only": GpuOnlyScheduler,
                 "round-robin": RoundRobinScheduler}
     if args.scheduler == "resource-aware":
-        scheduler = ResourceAwareScheduler(ServiceTimeProfile.from_file(args.service_profile))
+        service_profile = ServiceTimeProfile.from_file(args.service_profile)
+        if (service_profile.cuda_tf32 is None
+                or service_profile.cuda_cudnn_conv_algo_search is None
+                or service_profile.packages is None):
+            raise ValueError("legacy T11 profile lacks precision/runtime metadata; recalibrate with the current profiling CLI")
+        if service_profile.cuda_tf32 != args.cuda_tf32:
+            raise ValueError("T11 cuda_tf32 does not match pipeline --cuda-tf32; recalibrate or match the mode")
+        if service_profile.cuda_cudnn_conv_algo_search != CUDA_CUDNN_CONV_ALGO_SEARCH:
+            raise ValueError("T11 cuDNN algorithm search does not match the pipeline; recalibrate")
+        current_packages = runtime_packages()
+        mismatched = [name for name, value in current_packages.items()
+                      if service_profile.packages.get(name) != value]
+        if mismatched:
+            raise ValueError("T11 runtime package versions do not match this pipeline: "
+                             + ", ".join(mismatched) + "; recalibrate")
+        batch_profile = None
+        if args.gpu_batch_size > 1:
+            batch_profile = BatchServiceTimeProfile.from_file(args.batch_service_profile)
+            if batch_profile.cuda_tf32 != args.cuda_tf32:
+                raise ValueError("batch profile cuda_tf32 does not match pipeline; recalibrate")
+            if batch_profile.cuda_cudnn_conv_algo_search != CUDA_CUDNN_CONV_ALGO_SEARCH:
+                raise ValueError("batch profile cuDNN algorithm search does not match pipeline; recalibrate")
+            if batch_profile.packages != current_packages:
+                raise ValueError("batch profile runtime package versions do not match this pipeline; recalibrate")
+            if batch_profile.packages != service_profile.packages:
+                raise ValueError("singleton and batch profiles use different runtime packages")
+            if batch_profile.gpu_workers != args.gpu_workers:
+                raise ValueError("batch profile GPU worker count does not match --gpu-workers")
+            if batch_profile.preprocess_workers != args.gpu_preprocess_workers:
+                raise ValueError("batch profile preprocessing worker count does not match --gpu-preprocess-workers")
+            if batch_profile.batch_size != args.gpu_batch_size:
+                raise ValueError("batch profile size does not match --gpu-batch-size")
+        scheduler = ResourceAwareScheduler(
+            service_profile,
+            worker_counts={Device.CPU: 1, Device.GPU: args.gpu_workers},
+            batch_profile=batch_profile,
+            gpu_batch_size=args.gpu_batch_size,
+            gpu_batch_wait_s=args.gpu_batch_wait_ms / 1000.0,
+            adaptive_batch_wait=args.adaptive_gpu_batch_wait,
+        )
     else:
         scheduler = policies[args.scheduler]()
-    logger = ResourceCSVLogger(directory / "resources.csv")
-    collector = None
+    logger = collector = gpu_probe = monitor = None
     try:
+        logger = ResourceCSVLogger(directory / "resources.csv")
+        gpu_probe = GPUProbe(
+            device_index=args.gpu_index,
+            device_uuid=args.gpu_uuid,
+            enabled=not args.no_gpu_telemetry,
+        )
+        if args.scheduler == "resource-aware" and args.gpu_batch_size > 1:
+            gpu_probe.start()
+            expected_hardware = batch_profile.hardware or {}
+            expected_uuid = expected_hardware.get("uuid")
+            actual_uuid = gpu_probe.metadata.get("uuid")
+            expected_name = expected_hardware.get("name")
+            actual_name = gpu_probe.metadata.get("name")
+            if expected_uuid and actual_uuid and expected_uuid != actual_uuid:
+                raise ValueError("batch profile GPU UUID does not match the selected GPU")
+            if expected_name and actual_name and expected_name != actual_name:
+                raise ValueError("batch profile GPU model does not match the selected GPU")
+            if expected_uuid and not actual_uuid:
+                raise ValueError("cannot verify batch profile GPU identity; enable GPU telemetry")
         collector = MetricsCollector(directory)
-        controller = Controller(scheduler, backends, collector=collector)
+        controller = Controller(
+            scheduler, backends, collector=collector, worker_backends=backend_pools,
+            gpu_batch_size=args.gpu_batch_size,
+            gpu_batch_wait_s=args.gpu_batch_wait_ms / 1000.0,
+            adaptive_gpu_batch_wait=args.adaptive_gpu_batch_wait)
         monitor = ResourceMonitor(
             interval_s=args.monitor_interval, max_age_s=args.max_sample_age,
-            gpu_probe=GPUProbe(device_index=args.gpu_index, device_uuid=args.gpu_uuid,
-                               enabled=not args.no_gpu_telemetry),
+            gpu_probe=gpu_probe,
             worker_state_provider=registry.snapshot,
+            worker_pool_state_provider=registry.snapshot_pools,
             queue_lengths_provider=controller.queues.queue_lengths,
+            model_queue_stats_provider=controller.queues.model_queue_stats,
             phase_provider=phase.get, sink=logger,
         )
-    except BaseException:
-        logger.close()
-        if collector is not None:
-            collector.close()
+        controller.monitor = monitor
+        display = LiveDisplay(collector, monitor, logger, phase, args.scheduler,
+                              window_s=args.window, update_s=args.update) if args.live else None
+    except BaseException as exc:
+        cleanup_errors = []
+        for component in (monitor, gpu_probe, collector, logger):
+            if component is not None:
+                try:
+                    component.close()
+                except Exception as cleanup_exc:
+                    cleanup_errors.append(f"{type(cleanup_exc).__name__}: {cleanup_exc}")
+        if cleanup_errors:
+            note = "build_pipeline cleanup errors: " + "; ".join(cleanup_errors)
+            if hasattr(exc, "add_note"):
+                exc.add_note(note)
+            else:
+                setattr(exc, "cleanup_errors", tuple(cleanup_errors))
         raise
-    controller.monitor = monitor
-    display = LiveDisplay(collector, monitor, logger, phase, args.scheduler,
-                          window_s=args.window, update_s=args.update) if args.live else None
-    return Pipeline(controller, monitor, logger, backends, phase, collector, display)
+    return Pipeline(
+        controller, monitor, logger, backends, phase, collector, display, backend_pools)
 
 
 def create_jobs(args) -> list[Job]:
+    """Create a fixed-size list of jobs from command-line options."""
     return [Job(f"job-{index + 1:06d}", args.models[index % len(args.models)], args.input)
             for index in range(args.jobs)]
 
 def create_workload(args) -> WorkloadManifest:
+    """Load a supplied workload manifest or generate a workload from options."""
     if args.manifest is not None:
         return WorkloadManifest.load(args.manifest)
     return generate_workload(count=args.jobs, models=tuple(args.models), input_ref=args.input,
@@ -192,10 +221,12 @@ def create_workload(args) -> WorkloadManifest:
 
 
 def _error(exc: BaseException) -> str:
+    """Format an exception for inclusion in a run report."""
     return f"{type(exc).__name__}: {exc}"
 
 
 def write_results(directory: Path, pipeline: Pipeline | None, report: dict) -> None:
+    """Reconcile controller outcomes and persist run artifacts and summary metrics."""
     jobs = list(pipeline.controller.jobs.values()) if pipeline else []
     accepted, terminal = pipeline.controller.queues.reconcile() if pipeline else (0, 0)
     report["jobs"] = summarize_jobs(jobs, accepted, terminal)
@@ -207,6 +238,13 @@ def write_results(directory: Path, pipeline: Pipeline | None, report: dict) -> N
             (directory / "scheduler_decisions.jsonl").write_text(
                 "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in decisions), encoding="utf-8")
             report["scheduler_decisions"] = len(decisions)
+        if pipeline.controller.adaptive_gpu_batch_wait:
+            import json
+            batch_decisions = pipeline.controller.batch_wait_decisions
+            (directory / "batch_wait_decisions.jsonl").write_text(
+                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in batch_decisions),
+                encoding="utf-8")
+            report["batch_wait_decisions"] = len(batch_decisions)
         report["monitor"] = pipeline.monitor.diagnostics
         report["logger"] = pipeline.logger.stats
         report["collector"] = pipeline.collector.stats
@@ -220,6 +258,7 @@ def write_results(directory: Path, pipeline: Pipeline | None, report: dict) -> N
 
 
 def run_pipeline(args, directory: Path) -> dict:
+    """Execute one workload and coordinate monitoring, reporting and cleanup."""
     report = {"status": "running", "run_directory": str(directory),
               "schema_version": 2, "memory_unit": MEMORY_UNIT,
               "requested_jobs": args.jobs, "errors": [], "interrupted": False}
@@ -244,6 +283,28 @@ def run_pipeline(args, directory: Path) -> dict:
             device.value: getattr(adapter.backend, "session_providers", {})
             for device, adapter in pipeline.backends.items()
         }
+        report["backend_pool_sessions"] = {
+            device.value: [
+                getattr(adapter.backend, "session_providers", {})
+                for adapter in members
+            ]
+            for device, members in (pipeline.backend_pools or {
+                device: (adapter,) for device, adapter in pipeline.backends.items()
+            }).items()
+        }
+        report["batch_session_providers"] = {
+            device.value: getattr(adapter.backend, "batch_session_providers", {})
+            for device, adapter in pipeline.backends.items()
+        }
+        report["backend_pool_batch_sessions"] = {
+            device.value: [
+                getattr(adapter.backend, "batch_session_providers", {})
+                for adapter in members
+            ]
+            for device, members in (pipeline.backend_pools or {
+                device: (adapter,) for device, adapter in pipeline.backends.items()
+            }).items()
+        }
         if args.require_gpu_metrics:
             sample = pipeline.monitor.read_sample()
             if sample.values["gpu_memory_total_mb"] is None:
@@ -265,7 +326,10 @@ def run_pipeline(args, directory: Path) -> dict:
     except Exception as exc:
         report["errors"].append(_error(exc))
     finally:
-        write_replay_csv(directory / "replay.csv", replay_records)
+        try:
+            write_replay_csv(directory / "replay.csv", replay_records)
+        except Exception as exc:
+            report["errors"].append(_error(exc))
         report["replay"] = summarize_replay(replay_records)
         if pipeline is not None:
             pipeline.phase.set("drain")
@@ -301,15 +365,34 @@ def run_pipeline(args, directory: Path) -> dict:
             if args.profile:
                 try:
                     report["profiles"] = {}
-                    for device, adapter in pipeline.backends.items():
-                        paths = getattr(adapter.backend, "profile_paths", {})
-                        report["profiles"][device.value] = {
-                            model: {"path": str(Path(path).relative_to(directory)),
-                                    **summarize_profile(path)} for model, path in paths.items()
-                        }
-                    for model in MODEL_REGISTRY:
-                        if not report["profiles"]["gpu"].get(model, {}).get("cuda_compute_verified"):
-                            raise RuntimeError(f"no CUDA compute trace for {model}")
+                    pools = pipeline.backend_pools or {
+                        device: (adapter,) for device, adapter in pipeline.backends.items()
+                    }
+                    for device, members in pools.items():
+                        worker_profiles = {}
+                        for index, adapter in enumerate(members):
+                            paths = getattr(adapter.backend, "profile_paths", {})
+                            worker_profiles[f"worker_{index}"] = {
+                                model: {"path": str(Path(path).relative_to(directory)),
+                                        **summarize_profile(path)}
+                                for model, path in paths.items()
+                            }
+                        report["profiles"][device.value] = (
+                            worker_profiles["worker_0"] if len(members) == 1
+                            else {"workers": worker_profiles}
+                        )
+                    if Device.GPU.value in pipeline.controller.diagnostics["active_devices"]:
+                        gpu_profiles = report["profiles"]["gpu"]
+                        worker_profiles = gpu_profiles.get("workers", {}).values() if "workers" in gpu_profiles else (gpu_profiles,)
+                        for worker_profile in worker_profiles:
+                            for model in MODEL_REGISTRY:
+                                if not worker_profile.get(model, {}).get("cuda_compute_verified"):
+                                    raise RuntimeError(f"no CUDA compute trace for {model}")
+                                if args.gpu_batch_size > 1:
+                                    batch_key = f"{model}_batch{args.gpu_batch_size}"
+                                    if not worker_profile.get(batch_key, {}).get("cuda_compute_verified"):
+                                        raise RuntimeError(
+                                            f"no CUDA compute trace for {model} dedicated batch session")
                 except Exception as exc:
                     report["errors"].append(_error(exc))
             try:
@@ -338,6 +421,7 @@ def run_pipeline(args, directory: Path) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments, create the run directory and execute the pipeline."""
     args = parse_args(argv)
     try:
         directory = create_run_directory(args)

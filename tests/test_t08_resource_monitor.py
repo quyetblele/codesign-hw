@@ -105,6 +105,30 @@ class MonitorTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 mapping["bad"] = 1
 
+    def test_per_model_queue_stats_are_validated_and_immutable(self):
+        provider = lambda: {
+            "mobilenetv2": {"queue_depth": 3, "oldest_age_ms": 12.5},
+            "resnet50": {"queue_depth": 0, "oldest_age_ms": 0.0},
+        }
+        monitor = self.monitor(model_queue_stats_provider=provider)
+        self.start(monitor)
+        sample = monitor.read_sample()
+        self.assertEqual(sample.model_queue_stats["mobilenetv2"]["queue_depth"], 3)
+        self.assertEqual(sample.model_queue_stats["mobilenetv2"]["oldest_age_ms"], 12.5)
+        with self.assertRaises(TypeError):
+            sample.model_queue_stats["mobilenetv2"]["queue_depth"] = 0
+        with self.assertRaises(TypeError):
+            sample.model_queue_stats["new-model"] = {"queue_depth": 0, "oldest_age_ms": 0.0}
+
+    def test_invalid_per_model_queue_stats_are_not_fabricated(self):
+        monitor = self.monitor(model_queue_stats_provider=lambda: {
+            "mobilenetv2": {"queue_depth": -1, "oldest_age_ms": 2.0}
+        })
+        self.start(monitor)
+        sample = monitor.read_sample()
+        self.assertEqual(sample.model_queue_stats, {})
+        self.assertIn("model_queue_stats", sample.errors)
+
     def test_probe_failure_preserves_other_probe_and_reports_null(self):
         self.system.failure = True
         monitor = self.monitor()
@@ -189,6 +213,20 @@ class MonitorTest(unittest.TestCase):
             self.registry.set_running(Device.CPU, "resnet50", 1)
         self.registry.set_ready(Device.CPU)
         self.assertTrue(self.registry.snapshot()[Device.CPU].estimated_remaining_known)
+
+    def test_snapshot_exposes_immutable_per_worker_pool_and_fresh_state_time(self):
+        monitor = self.monitor(worker_pool_state_provider=self.registry.snapshot_pools)
+        self.start(monitor)
+        self.registry.set_ready(Device.CPU, "cpu-0")
+        self.registry.set_ready(Device.GPU, "gpu-0")
+        self.registry.set_ready(Device.GPU, "gpu-1")
+        sample = monitor.read_sample()
+        snapshot = sample.snapshot()
+        gpu_states = [state for state in snapshot.worker_pools[Device.GPU] if state.available]
+        self.assertEqual({state.worker_id for state in gpu_states}, {"gpu-0", "gpu-1"})
+        self.assertGreater(snapshot.state_timestamp_s, 0)
+        with self.assertRaises(TypeError):
+            sample.worker_pools[Device.GPU] = ()
 
     def test_bad_configuration(self):
         for options in ({"interval_s": 0}, {"max_age_s": float("nan")}):

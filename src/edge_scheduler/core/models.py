@@ -36,6 +36,9 @@ class Job:
     result: Any = None
     error: Optional[str] = None
     scheduler_overhead_s: Optional[float] = None
+    batch_collect_wait_s: float = 0.0
+    batch_size: int = 1
+    arrival_schedule_provided: bool = False
 
     def mark_waiting(self) -> None:
         self.status = JobStatus.WAITING

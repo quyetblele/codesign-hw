@@ -27,3 +27,14 @@ Thumbs.db
 *.tmp
 *.log
 *:Zone.Identifier
+# Benchmark run artifacts are retained locally; do not add thousands of raw per-Job logs by default.
+/logs/**
+
+# Build and development tooling
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/

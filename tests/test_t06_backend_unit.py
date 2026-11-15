@@ -88,6 +88,102 @@ class BackendUnitTest(unittest.TestCase):
             self.assertEqual(call.kwargs["providers"], ["CPUExecutionProvider"])
         self.preload.assert_not_called()
 
+    def test_batch_inference_splits_outputs_and_preserves_batch_shape(self):
+        backend = self.backend()
+        backend.prepare()
+        session = self.sessions[0]
+        session.run.return_value = [np.arange(3000, dtype=np.float32).reshape(3, 1000)]
+        outputs = backend.infer_batch("mobilenetv2", ["input.png", "input.png", "input.png"])
+        self.assertEqual([value.shape for value in outputs], [(1, 1000)] * 3)
+        tensor = session.run.call_args.args[1]["input"]
+        self.assertEqual(tensor.shape, (3, 3, 224, 224))
+        np.testing.assert_array_equal(outputs[0], np.arange(1000, dtype=np.float32)[None])
+        np.testing.assert_array_equal(outputs[2], np.arange(2000, 3000, dtype=np.float32)[None])
+
+    def test_batch_inference_rejects_empty_or_bad_batch_output(self):
+        backend = self.backend()
+        backend.prepare()
+        for refs in ([], (), None):
+            with self.subTest(refs=refs), self.assertRaises(ValueError):
+                backend.infer_batch("mobilenetv2", refs)
+        self.sessions[0].run.return_value = [np.zeros((1, 1000), np.float32)]
+        with self.assertRaisesRegex(RuntimeError, "expected batch output shape"):
+            backend.infer_batch("mobilenetv2", ["input.png", "input.png"])
+
+    def test_gpu_prepare_warms_configured_max_batch_shape(self):
+        original_factory = self.factory.side_effect
+        def dynamic_factory(path, **kwargs):
+            session = original_factory(path, **kwargs)
+            def dynamic_output(_names, feeds):
+                batch_size = next(iter(feeds.values())).shape[0]
+                return [np.zeros((batch_size, 1000), dtype=np.float32)]
+            session.run.side_effect = dynamic_output
+            return session
+        self.factory.side_effect = dynamic_factory
+        backend = self.backend(GPUBackend, batch_warmup_size=3)
+        backend.prepare()
+        self.assertEqual(len(self.sessions), 4)
+        for session, expected_size in zip(self.sessions, (1, 3, 1, 3)):
+            sizes = [next(iter(call.args[1].values())).shape[0]
+                     for call in session.run.call_args_list]
+            self.assertEqual(sizes, [expected_size])
+        self.assertEqual(set(backend.session_providers), set(MODEL_REGISTRY))
+        self.assertEqual(set(backend.batch_session_providers), set(MODEL_REGISTRY))
+        backend.close()
+        self.assertEqual(backend.batch_session_providers, {})
+
+    def test_batch_inference_uses_dedicated_session_and_single_path_stays_separate(self):
+        original_factory = self.factory.side_effect
+        def dynamic_factory(path, **kwargs):
+            session = original_factory(path, **kwargs)
+            def dynamic_output(_names, feeds):
+                batch_size = next(iter(feeds.values())).shape[0]
+                return [np.zeros((batch_size, 1000), dtype=np.float32)]
+            session.run.side_effect = dynamic_output
+            return session
+        self.factory.side_effect = dynamic_factory
+        backend = self.backend(GPUBackend, batch_warmup_size=3)
+        backend.prepare()
+        single_session, batch_session = self.sessions[:2]
+        single_calls = single_session.run.call_count
+        batch_calls = batch_session.run.call_count
+        outputs = backend.infer_batch(
+            "mobilenetv2", ["input.png", "input.png", "input.png"])
+        self.assertEqual([value.shape for value in outputs], [(1, 1000)] * 3)
+        self.assertEqual(single_session.run.call_count, single_calls)
+        self.assertEqual(batch_session.run.call_count, batch_calls + 1)
+        backend.infer("mobilenetv2", "input.png")
+        self.assertEqual(single_session.run.call_count, single_calls + 1)
+        self.assertEqual(batch_session.run.call_count, batch_calls + 1)
+        backend.close()
+
+    def test_cpu_backend_rejects_gpu_batch_shape_warmup(self):
+        with self.assertRaisesRegex(ValueError, "only supported for GPU"):
+            self.backend(CPUBackend, batch_warmup_size=2)
+
+    def test_parallel_batch_preprocessing_executor_lifecycle(self):
+        original_factory = self.factory.side_effect
+        def dynamic_factory(path, **kwargs):
+            session = original_factory(path, **kwargs)
+            def dynamic_output(_names, feeds):
+                batch_size = next(iter(feeds.values())).shape[0]
+                return [np.zeros((batch_size, 1000), dtype=np.float32)]
+            session.run.side_effect = dynamic_output
+            return session
+        self.factory.side_effect = dynamic_factory
+        backend = self.backend(GPUBackend, batch_warmup_size=3, preprocess_workers=2)
+        backend.prepare()
+        self.assertIsNotNone(backend._preprocess_executor)
+        outputs = backend.infer_batch(
+            "mobilenetv2", ["input.png", "input.png", "input.png"])
+        self.assertEqual([value.shape for value in outputs], [(1, 1000)] * 3)
+        backend.close()
+        self.assertIsNone(backend._preprocess_executor)
+
+    def test_cpu_backend_rejects_parallel_preprocessing(self):
+        with self.assertRaisesRegex(ValueError, "only supported for GPU"):
+            self.backend(CPUBackend, preprocess_workers=2)
+
     def test_lifecycle_and_reprepare_after_close(self):
         backend = self.backend()
         with self.assertRaisesRegex(RuntimeError, "not prepared"):
@@ -184,12 +280,27 @@ class BackendUnitTest(unittest.TestCase):
         finally:
             os.chdir(previous)
 
+    def test_cuda_precision_provider_setting_is_explicit(self):
+        backend = self.backend(GPUBackend)
+        backend.prepare()
+        requested = [call.kwargs["providers"][0][1] for call in self.factory.call_args_list]
+        self.assertTrue(all(options["use_tf32"] == 0 for options in requested))
+        self.assertTrue(all(options["cudnn_conv_algo_search"] == "EXHAUSTIVE" for options in requested))
+        backend.close()
+
+        self.factory.reset_mock()
+        tf32_backend = self.backend(GPUBackend, use_tf32=True)
+        tf32_backend.prepare()
+        requested = [call.kwargs["providers"][0][1] for call in self.factory.call_args_list]
+        self.assertTrue(all(options["use_tf32"] == 1 for options in requested))
+
     def test_gpu_run_failure_is_not_retried_on_cpu(self):
         backend = self.backend(GPUBackend, device_id=2)
         backend.prepare()
         self.preload.assert_called_once()
         self.assertEqual(self.factory.call_args.kwargs["providers"][0],
-                         ("CUDAExecutionProvider", {"device_id": 2}))
+                         ("CUDAExecutionProvider", {"device_id": 2, "use_tf32": 0,
+                                                  "cudnn_conv_algo_search": "EXHAUSTIVE"}))
         session = self.sessions[0]
         count = session.run.call_count
         session.run.side_effect = RuntimeError("CUDA device lost")
@@ -221,7 +332,8 @@ class BackendUnitTest(unittest.TestCase):
 
     def test_invalid_configuration(self):
         for options in ({"warmup_runs": 0}, {"intra_op_num_threads": 0},
-                        {"device_id": -1}, {"warmup_runs": True}):
+                        {"device_id": -1}, {"warmup_runs": True}, {"use_tf32": 1},
+                         {"cudnn_conv_algo_search": "UNKNOWN"}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 CPUBackend(**options)
 

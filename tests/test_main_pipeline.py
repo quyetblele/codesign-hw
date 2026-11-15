@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import tempfile
 import time
 import unittest
@@ -85,10 +86,18 @@ class MainPipelineTest(unittest.TestCase):
         self.assertTrue(report["jobs"]["reconciled"])
         with (directory / "jobs.csv").open() as stream:
             rows = list(csv.DictReader(stream))
+        rows.sort(key=lambda row: row["job_id"])
         self.assertEqual([row["device"] for row in rows], ["cpu", "gpu"] * 3)
         self.assertEqual([row["top1_class"] for row in rows], ["1", "2"] * 3)
         self.assertTrue(all(float(row["latency_s"]) >= float(row["execution_s"]) for row in rows))
         self.assertTrue((directory / "config.json").is_file())
+        config = json.loads((directory / "config.json").read_text())
+        self.assertIs(config["cuda_tf32"], False)
+        self.assertEqual(config["cuda_cudnn_conv_algo_search"], "EXHAUSTIVE")
+        for package in ("Pillow", "onnxruntime-gpu", "nvidia-cudnn-cu12", "nvidia-cublas-cu12",
+                        "nvidia-cuda-runtime-cu12", "nvidia-cuda-nvrtc-cu12",
+                        "nvidia-cufft-cu12", "nvidia-curand-cu12", "nvidia-nvjitlink-cu12"):
+            self.assertIn(package, config["packages"])
         with (directory / "resources.csv").open() as stream:
             samples = list(csv.DictReader(stream))
         self.assertGreater(len(samples), 0)
@@ -98,19 +107,26 @@ class MainPipelineTest(unittest.TestCase):
         self.assertEqual(report["logger"]["dropped_samples"], 0)
         self.assert_closed(report)
 
-    def test_cpu_only_routes_all_jobs_to_cpu_but_prepares_both_backends(self):
-        code, _, report = self.run_main("--scheduler", "cpu-only")
+    def test_cpu_only_routes_all_jobs_to_cpu_without_preparing_gpu(self):
+        code, directory, report = self.run_main("--scheduler", "cpu-only")
         self.assertEqual(code, 0, report)
         self.assertEqual(report["jobs"]["devices"]["cpu"]["completed"], 6)
         self.assertEqual(report["jobs"]["devices"]["gpu"]["assigned"], 0)
-        self.assertTrue(self.cpu.prepared and self.gpu.prepared)
+        self.assertTrue(self.cpu.prepared)
+        self.assertFalse(self.gpu.prepared)
+        config = json.loads((directory / "config.json").read_text())
+        self.assertEqual(config["prepared_devices"], ["cpu"])
         self.assert_closed(report)
 
-    def test_gpu_only_routes_all_jobs_to_gpu(self):
-        code, _, report = self.run_main("--scheduler", "gpu-only")
+    def test_gpu_only_routes_all_jobs_to_gpu_without_preparing_cpu(self):
+        code, directory, report = self.run_main("--scheduler", "gpu-only")
         self.assertEqual(code, 0, report)
         self.assertEqual(report["jobs"]["devices"]["gpu"]["completed"], 6)
         self.assertEqual(report["jobs"]["devices"]["cpu"]["assigned"], 0)
+        self.assertTrue(self.gpu.prepared)
+        self.assertFalse(self.cpu.prepared)
+        config = json.loads((directory / "config.json").read_text())
+        self.assertEqual(config["prepared_devices"], ["gpu"])
         self.assert_closed(report)
 
     def test_bad_input_is_logged_as_failed_jobs_and_nonzero_exit(self):
@@ -190,6 +206,86 @@ class MainPipelineTest(unittest.TestCase):
         self.assertEqual(report["jobs"]["completed_jobs"], 1)
         self.assert_closed(report)
 
+    def test_build_pipeline_rolls_back_partial_resource_construction(self):
+        args = app.parse_args(["--live", "--no-gpu-telemetry"])
+        failures = (
+            ("GPUProbe", "probe construction failed"),
+            ("ResourceMonitor", "monitor construction failed"),
+            ("LiveDisplay", "display construction failed"),
+        )
+        owned_names = {"resource-csv-writer", "metrics-writer"}
+        for component, message in failures:
+            with self.subTest(component=component):
+                run_dir = self.directory / component
+                run_dir.mkdir()
+                before = {thread.ident for thread in threading.enumerate()
+                          if thread.name in owned_names}
+                with patch.object(app, component, side_effect=RuntimeError(message)):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        build_args = args
+                        app.build_pipeline(build_args, run_dir)
+                after = {thread.ident for thread in threading.enumerate()
+                         if thread.name in owned_names}
+                self.assertEqual(after, before)
+
+    def test_replay_artifact_write_failure_still_closes_pipeline(self):
+        with patch.object(app, "write_replay_csv", side_effect=OSError("replay disk full")):
+            code, _, report = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertTrue(any("replay disk full" in error for error in report["errors"]))
+        self.assert_closed(report)
+
+    def test_gpu_probe_constructor_failure_closes_logger(self):
+        from unittest.mock import Mock
+
+        logger = Mock()
+        args = app.parse_args(["--scheduler", "cpu-only", "--no-gpu-telemetry"])
+        with patch.object(app, "ResourceCSVLogger", return_value=logger), (
+            patch.object(app, "GPUProbe", side_effect=RuntimeError("probe init failed"))
+        ):
+            with self.assertRaisesRegex(RuntimeError, "probe init failed"):
+                app.build_pipeline(args, self.directory)
+        logger.close.assert_called_once_with()
+
+    def test_monitor_constructor_failure_releases_resources(self):
+        from unittest.mock import Mock
+
+        logger, probe, collector = Mock(), Mock(), Mock()
+        args = app.parse_args(["--scheduler", "cpu-only", "--no-gpu-telemetry"])
+        with patch.object(app, "ResourceCSVLogger", return_value=logger), (
+            patch.object(app, "GPUProbe", return_value=probe)
+        ), patch.object(app, "MetricsCollector", return_value=collector), (
+            patch.object(app, "ResourceMonitor", side_effect=RuntimeError("monitor init failed"))
+        ):
+            with self.assertRaisesRegex(RuntimeError, "monitor init failed"):
+                app.build_pipeline(args, self.directory)
+
+        collector.close.assert_called_once_with()
+        probe.close.assert_called_once_with()
+        logger.close.assert_called_once_with()
+
+    def test_cleanup_error_does_not_hide_initial_setup_failure(self):
+        from unittest.mock import Mock
+
+        logger, probe, collector = Mock(), Mock(), Mock()
+        probe.close.side_effect = OSError("probe cleanup failed")
+        args = app.parse_args(["--scheduler", "cpu-only", "--no-gpu-telemetry"])
+        with patch.object(app, "ResourceCSVLogger", return_value=logger), (
+            patch.object(app, "GPUProbe", return_value=probe)
+        ), patch.object(app, "MetricsCollector", return_value=collector), (
+            patch.object(app, "ResourceMonitor", side_effect=RuntimeError("monitor init failed"))
+        ):
+            with self.assertRaisesRegex(RuntimeError, "monitor init failed") as raised:
+                app.build_pipeline(args, self.directory)
+
+        explanation = (
+            " ".join(getattr(raised.exception, "cleanup_errors", ()))
+            + " ".join(getattr(raised.exception, "__notes__", ()))
+        )
+        self.assertIn("probe cleanup failed", explanation)
+        collector.close.assert_called_once_with()
+        logger.close.assert_called_once_with()
+
     def test_resource_sink_failure_is_not_reported_as_success(self):
         with patch.object(app.ResourceCSVLogger, "record_resource", side_effect=OSError("disk full")):
             code, _, report = self.run_main()
@@ -197,6 +293,27 @@ class MainPipelineTest(unittest.TestCase):
         self.assertEqual(report["jobs"]["completed_jobs"], 6)
         self.assertIn("disk full", report["monitor"]["sink_error"])
         self.assert_closed(report)
+
+    def test_gpu_worker_pool_runs_through_main_and_closes_every_session(self):
+        second_gpu = FakeBackend(Device.GPU)
+        with patch.object(app, "GPUBackend", side_effect=[self.gpu, second_gpu]):
+            code, _, report = self.run_main(
+                "--scheduler", "gpu-only", "--gpu-workers", "2")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["jobs"]["completed_jobs"], 6)
+        self.assertEqual(report["controller"]["worker_counts"]["gpu"], 2)
+        self.assertEqual(len(report["backend_pool_sessions"]["gpu"]), 2)
+        self.assertTrue(self.gpu.prepared and second_gpu.prepared)
+        self.assertTrue(self.gpu.closed and second_gpu.closed)
+        self.assert_closed(report)
+
+    def test_resource_aware_cli_accepts_capacity_aware_gpu_pool(self):
+        args = app.parse_args([
+            "--scheduler", "resource-aware", "--service-profile", "profile.json",
+            "--gpu-workers", "2",
+        ])
+        self.assertEqual(args.gpu_workers, 2)
+        self.assertEqual(args.scheduler, "resource-aware")
 
     def test_invalid_cli_values_fail_before_creating_output(self):
         for arguments in (["--jobs", "0"], ["--monitor-interval", "nan"],
@@ -254,8 +371,16 @@ class RealPipelineIntegrationTest(unittest.TestCase):
                     expected_cpu = 4 if policy == "cpu-only" else 0 if policy == "gpu-only" else 2
                     self.assertEqual(report["jobs"]["devices"]["cpu"]["assigned"], expected_cpu)
                     self.assertGreater(report["resources"]["metrics"]["gpu_memory_total_mb"]["valid_samples"], 0)
-                    for model in ("mobilenetv2", "resnet50"):
-                        self.assertTrue(report["profiles"]["gpu"][model]["cuda_compute_verified"])
+                    if policy == "cpu-only":
+                        self.assertEqual(report["session_providers"]["gpu"], {})
+                        self.assertEqual(report["profiles"]["gpu"], {})
+                    else:
+                        if policy == "gpu-only":
+                            self.assertEqual(report["session_providers"]["cpu"], {})
+                        else:
+                            self.assertEqual(set(report["session_providers"]["cpu"]), {"mobilenetv2", "resnet50"})
+                        for model in ("mobilenetv2", "resnet50"):
+                            self.assertTrue(report["profiles"]["gpu"][model]["cuda_compute_verified"])
 
 
 if __name__ == "__main__":

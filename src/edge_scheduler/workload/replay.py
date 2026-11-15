@@ -36,7 +36,8 @@ def replay_workload(manifest: WorkloadManifest, submit: Callable, pump: Callable
             if remaining > 0:
                 sleep(min(poll_interval_s, remaining))
         job = Job(item.job_id, item.model_id, item.input_ref,
-                  arrival_offset_s=item.arrival_offset_s)
+                  arrival_offset_s=item.arrival_offset_s,
+                  arrival_schedule_provided=True)
         submit(job)
         actual = clock() - begin
         record = ReplayRecord(item.job_id, item.arrival_offset_s, actual,

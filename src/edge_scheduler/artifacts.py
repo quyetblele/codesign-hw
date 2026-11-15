@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import fcntl
 import json
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from uuid import uuid4
 
@@ -32,3 +33,22 @@ def mark_latest(directory: Path, run_type: str, status: str) -> None:
                 if previous.get("started_at", "") > pointer["started_at"]:
                     continue
             write_json(target, pointer)
+
+
+RUNTIME_PACKAGES = (
+    "numpy", "Pillow", "onnxruntime-gpu", "psutil", "nvidia-ml-py", "matplotlib",
+    "nvidia-cuda-runtime-cu12", "nvidia-cuda-nvrtc-cu12", "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12", "nvidia-cufft-cu12", "nvidia-curand-cu12",
+    "nvidia-nvjitlink-cu12",
+)
+
+
+def runtime_packages() -> dict[str, str | None]:
+    """Preserve GPU math-library versions; missing optional wheels stay explicit."""
+    result = {}
+    for name in RUNTIME_PACKAGES:
+        try:
+            result[name] = version(name)
+        except PackageNotFoundError:
+            result[name] = None
+    return result

@@ -5,6 +5,7 @@ with infer. Importing edge_scheduler's contract package does not import ORT.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,9 +13,10 @@ import numpy as np
 import onnxruntime as ort
 
 from ..core.contract_validation import validate_backend_output
-from .model_registry import INPUT_SHAPE, MODEL_REGISTRY, PROJECT_ROOT, repository_file
+from .model_registry import INPUT_SHAPE, MODEL_REGISTRY, OUTPUT_SHAPE, PROJECT_ROOT, repository_file
 from ..core.models import Device
 from .preprocess import preprocess_image
+from .precision import CUDA_CUDNN_CONV_ALGO_SEARCH, CUDA_TF32_DEFAULT
 
 
 class OnnxBackend:
@@ -28,6 +30,10 @@ class OnnxBackend:
         device_id: int = 0,
         profile_dir: str | Path | None = None,
         preload_cuda: bool = True,
+        use_tf32: bool = CUDA_TF32_DEFAULT,
+        cudnn_conv_algo_search: str = CUDA_CUDNN_CONV_ALGO_SEARCH,
+        batch_warmup_size: int = 1,
+        preprocess_workers: int = 1,
         model_ids: tuple[str, ...] | None = None,
     ) -> None:
         if not isinstance(device, Device):
@@ -36,9 +42,15 @@ class OnnxBackend:
             ("warmup_runs", warmup_runs, 1),
             ("intra_op_num_threads", intra_op_num_threads, 1),
             ("device_id", device_id, 0),
+            ("batch_warmup_size", batch_warmup_size, 1),
+            ("preprocess_workers", preprocess_workers, 1),
         ):
             if type(value) is not int or value < minimum:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
+        if type(use_tf32) is not bool:
+            raise ValueError("use_tf32 must be bool")
+        if cudnn_conv_algo_search not in {"EXHAUSTIVE", "HEURISTIC", "DEFAULT"}:
+            raise ValueError("cudnn_conv_algo_search must be EXHAUSTIVE, HEURISTIC or DEFAULT")
         self._device = device
         self.root = Path(root).resolve()
         self.warmup_runs = warmup_runs
@@ -46,6 +58,16 @@ class OnnxBackend:
         self.device_id = device_id
         self.profile_dir = Path(profile_dir).resolve() if profile_dir is not None else None
         self.preload_cuda = preload_cuda
+        self.use_tf32 = use_tf32
+        self.cudnn_conv_algo_search = cudnn_conv_algo_search
+        self.batch_warmup_size = batch_warmup_size
+        self.preprocess_workers = preprocess_workers
+        if device is Device.CPU and (
+            batch_warmup_size != 1 or preprocess_workers != 1
+        ):
+            raise ValueError("batch warmup and parallel preprocessing are only supported for GPU backends")
+        if preprocess_workers > 1 and batch_warmup_size == 1:
+            raise ValueError("parallel preprocessing requires batch_warmup_size > 1")
         self.model_ids = tuple(MODEL_REGISTRY) if model_ids is None else tuple(model_ids)
         if not self.model_ids or len(set(self.model_ids)) != len(self.model_ids) or any(
             model not in MODEL_REGISTRY for model in self.model_ids
@@ -54,7 +76,11 @@ class OnnxBackend:
         self._sessions: dict[str, ort.InferenceSession] = {}
         self._input_names: dict[str, str] = {}
         self._output_names: dict[str, str] = {}
+        self._batch_sessions: dict[str, ort.InferenceSession] = {}
+        self._batch_input_names: dict[str, str] = {}
+        self._batch_output_names: dict[str, str] = {}
         self._profile_paths: dict[str, str] = {}
+        self._preprocess_executor: ThreadPoolExecutor | None = None
         self._ready = False
 
     @property
@@ -68,6 +94,11 @@ class OnnxBackend:
     @property
     def session_providers(self) -> dict[str, list[str]]:
         return {model: list(session.get_providers()) for model, session in self._sessions.items()}
+
+    @property
+    def batch_session_providers(self) -> dict[str, list[str]]:
+        return {model: list(session.get_providers())
+                for model, session in self._batch_sessions.items()}
 
     @property
     def profile_paths(self) -> dict[str, str]:
@@ -128,7 +159,8 @@ class OnnxBackend:
                         self.profile_dir / f"{self.device.value}_{model}_{generation}"
                     )
                 providers = [self._provider] if self.device is Device.CPU else [
-                    (self._provider, {"device_id": self.device_id}),
+                    (self._provider, {"device_id": self.device_id, "use_tf32": int(self.use_tf32),
+                                     "cudnn_conv_algo_search": self.cudnn_conv_algo_search}),
                     "CPUExecutionProvider",  # ORT may place small shape nodes on CPU.
                 ]
                 session = ort.InferenceSession(
@@ -151,6 +183,56 @@ class OnnxBackend:
                     output = session.run([outputs[0].name], {inputs[0].name: tensor})[0]
                     self._validate_output(output)
                 self._check_provider(session)
+
+                # Keep batch and singleton execution contexts separate. CUDA
+                # convolution algorithm selection can be shape-sensitive; sharing
+                # one session would repeatedly switch between N=1 and N=max.
+                if self.device is Device.GPU and self.batch_warmup_size > 1:
+                    batch_options = ort.SessionOptions()
+                    batch_options.intra_op_num_threads = self.intra_op_num_threads
+                    batch_options.inter_op_num_threads = 1
+                    batch_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                    batch_options.add_session_config_entry(
+                        "session.intra_op.allow_spinning", "0")
+                    if self.profile_dir is not None:
+                        batch_options.enable_profiling = True
+                        batch_options.profile_file_prefix = str(
+                            self.profile_dir /
+                            f"{self.device.value}_{model}_batch{self.batch_warmup_size}_{generation}")
+                    batch_session = ort.InferenceSession(
+                        str(path), sess_options=batch_options, providers=providers,
+                        enable_fallback=False)
+                    self._batch_sessions[model] = batch_session
+                    batch_session.disable_fallback()
+                    self._check_provider(batch_session)
+                    batch_inputs, batch_outputs = (
+                        batch_session.get_inputs(), batch_session.get_outputs())
+                    if len(batch_inputs) != 1 or len(batch_outputs) != 1:
+                        raise ValueError(f"{model} batch session must have one input and one output")
+                    self._check_metadata(batch_inputs[0], spec.input_shape,
+                                         f"{model} batch input")
+                    self._check_metadata(batch_outputs[0], spec.output_shape,
+                                         f"{model} batch output")
+                    self._batch_input_names[model] = batch_inputs[0].name
+                    self._batch_output_names[model] = batch_outputs[0].name
+                    batch_tensor = np.zeros(
+                        (self.batch_warmup_size, *INPUT_SHAPE[1:]), dtype=np.float32)
+                    for _ in range(self.warmup_runs):
+                        batch_output = batch_session.run(
+                            [batch_outputs[0].name],
+                            {batch_inputs[0].name: batch_tensor})[0]
+                        expected = (self.batch_warmup_size, OUTPUT_SHAPE[1])
+                        if (not isinstance(batch_output, np.ndarray)
+                                or batch_output.shape != expected
+                                or batch_output.dtype != np.float32
+                                or not np.isfinite(batch_output).all()):
+                            raise ValueError(
+                                f"invalid {model} dedicated batch warmup output: expected finite float32 {expected}")
+                    self._check_provider(batch_session)
+            if self.device is Device.GPU and self.preprocess_workers > 1:
+                self._preprocess_executor = ThreadPoolExecutor(
+                    max_workers=self.preprocess_workers,
+                    thread_name_prefix="gpu-preprocess")
             self._ready = True
         except Exception as exc:
             try:
@@ -180,6 +262,58 @@ class OnnxBackend:
         except Exception as exc:
             raise RuntimeError(f"{self.device.value} inference failed for {model_id}: {exc}") from exc
 
+    def infer_batch(self, model_id: str, input_refs: list[str] | tuple[str, ...]) -> list[np.ndarray]:
+        """Run one same-model batch and return one (1, 1000) output per input.
+
+        The caller must use this method serially from the backend's owning
+        worker, just like infer(). It does not change Controller scheduling.
+        """
+        if not self.ready:
+            raise RuntimeError("backend is not prepared; call prepare() before infer_batch()")
+        if not isinstance(model_id, str) or model_id not in self.model_ids:
+            raise ValueError(f"unsupported model_id: {model_id!r}")
+        if not isinstance(input_refs, (list, tuple)) or not input_refs:
+            raise ValueError("input_refs must be a non-empty list or tuple")
+
+        image_paths = [repository_file(self.root, reference) for reference in input_refs]
+        if self._preprocess_executor is not None:
+            tensors = list(self._preprocess_executor.map(preprocess_image, image_paths))
+        else:
+            tensors = [preprocess_image(image_path) for image_path in image_paths]
+        batch = np.ascontiguousarray(np.concatenate(tensors, axis=0), dtype=np.float32)
+        expected_input = (len(image_paths), *INPUT_SHAPE[1:])
+        if batch.shape != expected_input:
+            raise ValueError(f"invalid batch input shape: expected {expected_input}, got {batch.shape}")
+
+        use_dedicated = (
+            model_id in self._batch_sessions
+            and len(input_refs) == self.batch_warmup_size
+        )
+        session = (self._batch_sessions[model_id] if use_dedicated
+                   else self._sessions[model_id])
+        input_name = (self._batch_input_names[model_id] if use_dedicated
+                      else self._input_names[model_id])
+        output_name = (self._batch_output_names[model_id] if use_dedicated
+                       else self._output_names[model_id])
+        try:
+            self._check_provider(session)
+            output = session.run([output_name], {input_name: batch})[0]
+            self._check_provider(session)
+            expected_output = (len(image_paths), OUTPUT_SHAPE[1])
+            if not isinstance(output, np.ndarray) or output.shape != expected_output:
+                actual = getattr(output, "shape", None)
+                raise ValueError(f"expected batch output shape {expected_output}, got {actual}")
+            if output.dtype != np.float32 or not np.isfinite(output).all():
+                raise ValueError("batch inference output must be finite float32 scores")
+            results = [output[index:index + 1] for index in range(len(image_paths))]
+            for result in results:
+                self._validate_output(result)
+            return results
+        except Exception as exc:
+            raise RuntimeError(
+                f"{self.device.value} batch inference failed for {model_id}: {exc}"
+            ) from exc
+
     def close(self) -> None:
         """End traces and release all session references, even if finalizing fails."""
         self._ready = False
@@ -191,9 +325,22 @@ class OnnxBackend:
                         self._profile_paths[model] = session.end_profiling()
                     except Exception as exc:
                         errors.append(f"{model}: {exc}")
+                for model, session in self._batch_sessions.items():
+                    try:
+                        key = f"{model}_batch{self.batch_warmup_size}"
+                        self._profile_paths[key] = session.end_profiling()
+                    except Exception as exc:
+                        errors.append(f"{model} batch: {exc}")
         finally:
+            executor = self._preprocess_executor
+            self._preprocess_executor = None
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
             self._sessions.clear()
             self._input_names.clear()
             self._output_names.clear()
+            self._batch_sessions.clear()
+            self._batch_input_names.clear()
+            self._batch_output_names.clear()
         if errors:
             raise RuntimeError("could not finalize profiling: " + "; ".join(errors))

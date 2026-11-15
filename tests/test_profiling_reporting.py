@@ -1,6 +1,7 @@
 import contextlib
 import csv
 import io
+import threading
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,8 @@ from edge_scheduler.artifacts import mark_latest
 from edge_scheduler.inference import profiling
 from edge_scheduler.inference.cpu_backend import CPUBackend
 from edge_scheduler.core.models import Device
-from edge_scheduler.reporting import generate_report, main as report_main, memory_unit, select_run
+from edge_scheduler.reporting import (generate_report, main as report_main, memory_unit,
+                                      select_run, shade_phases, show)
 from edge_scheduler.runtime.schedulers import ServiceTimeProfile
 import test_main_pipeline as fixtures
 
@@ -25,6 +27,13 @@ class ProfilingTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
+
+    def test_worker_environment_preserves_package_and_existing_pythonpath(self):
+        with patch.dict(os.environ, {"PYTHONPATH": "existing-extra-path"}):
+            env = profiling.worker_environment()
+        expected_parent = str(Path(profiling.__file__).resolve().parents[2])
+        self.assertEqual(env["PYTHONPATH"].split(os.pathsep),
+                         [expected_parent, "existing-extra-path"])
 
     def test_real_cpu_profiles_are_isolated_exported_and_loadable(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -38,6 +47,15 @@ class ProfilingTest(unittest.TestCase):
         self.assertEqual(summary["memory_unit"], "MB")
         self.assertEqual(summary["schema_version"], 2)
         self.assertEqual(json.loads((run / "config.json").read_text())["memory_unit"], "MB")
+        config = json.loads((run / "config.json").read_text())
+        artifacts = config["artifacts"]
+        self.assertEqual(artifacts["input"]["sha256"],
+                         profiling.sha256_file(profiling.PROJECT_ROOT / "inputs/test.jpg"))
+        self.assertEqual(set(artifacts["models"]), {"mobilenetv2", "resnet50"})
+        for model, spec in profiling.MODEL_REGISTRY.items():
+            self.assertEqual(artifacts["models"][model]["sha256"],
+                             profiling.sha256_file(profiling.PROJECT_ROOT / spec.filename))
+        self.assertEqual(summary["artifacts"], artifacts)
         self.assertEqual(len(summary["profiles"]), 2)
         pids = set()
         for trial in summary["trials"]:
@@ -64,6 +82,25 @@ class ProfilingTest(unittest.TestCase):
         self.assertIn("RSS delta MB", report.read_text())
         self.assertIn("Memory unit: **MB**", report.read_text())
         self.assertEqual(len(list((renamed / "report" / "figures").glob("*.png"))), 2)
+
+    def test_trial_monitor_constructor_failure_closes_logger_thread(self):
+        config = {
+            "model_id": "mobilenetv2", "device": "cpu", "repeat": 1,
+            "interval": 0.01, "no_gpu_telemetry": True, "gpu_index": 0,
+            "gpu_uuid": None, "root": str(self.directory), "warmup": 1,
+            "threads": 1, "device_id": 0, "verify_cuda": False,
+            "input": "inputs/test.jpg", "require_gpu_metrics": False,
+            "cuda_tf32": False, "cuda_cudnn_conv_algo_search": "EXHAUSTIVE",
+        }
+        with patch("edge_scheduler.monitoring.resource_monitor.ResourceMonitor",
+                   side_effect=RuntimeError("monitor construction failed")):
+            code = profiling.run_trial(config, self.directory)
+        self.assertEqual(code, 1)
+        trial = json.loads((self.directory / "trial.json").read_text())
+        self.assertTrue(any("monitor construction failed" in error for error in trial["errors"]))
+        self.assertFalse(trial["logger"]["running"])
+        self.assertFalse(any(thread.name == "resource-csv-writer"
+                             for thread in threading.enumerate()))
 
     def test_bad_input_is_failed_and_not_loadable_for_calibration(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -116,6 +153,7 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(report_main([]), 0)
         self.assertEqual(len(list((directory / "report" / "figures").glob("*.png"))), 4)
         self.assertIn("Scheduler overhead", (directory / "report" / "report.md").read_text())
+        self.assertIn("Only backends selected by the scheduler are prepared", (directory / "report" / "report.md").read_text())
         self.assertEqual(report["memory_unit"], "MB")
         self.assertIn("Memory unit: **MB**", (directory / "report" / "report.md").read_text())
         self.assertEqual(select_run(None, self.directory), directory)
@@ -141,6 +179,21 @@ class ReportTest(unittest.TestCase):
         mark_latest(first, "pipeline", "passed")
         self.assertEqual(select_run(None, self.directory), second)
 
+    def test_historical_pipeline_report_accepts_csv_without_state_timestamp(self):
+        _, directory, _ = self.run_main()
+        path = directory / "resources.csv"
+        with path.open(encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            fields = [field for field in reader.fieldnames if field != "state_timestamp_s"]
+            rows = list(reader)
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        report = generate_report(directory)
+        self.assertTrue(report.is_file())
+        self.assertTrue((directory / "report" / "figures" / "queues.png").is_file())
+
     def test_historical_mib_report_preserves_saved_unit_and_values(self):
         _, directory, _ = self.run_main()
         config_path = directory / "config.json"
@@ -152,6 +205,33 @@ class ReportTest(unittest.TestCase):
         self.assertIn("Memory unit: **MiB** (1 MiB = 1,048,576 bytes)", report.read_text())
         self.assertEqual((directory / "resources.csv").read_bytes(), saved)
         self.assertEqual(memory_unit({}), "MiB")
+
+    def test_phase_shading_accepts_legacy_and_blank_state_timestamps(self):
+        class RecordingAxis:
+            def __init__(self):
+                self.spans = []
+
+            def axvspan(self, start, finish, **kwargs):
+                self.spans.append((start, finish))
+
+        cases = (
+            [
+                {"timestamp_s": "10", "phase": "prepare"},
+                {"timestamp_s": "12", "phase": "work"},
+            ],
+            [
+                {"timestamp_s": "10", "state_timestamp_s": "", "phase": "prepare"},
+                {"timestamp_s": "12", "state_timestamp_s": "", "phase": "work"},
+            ],
+        )
+        for rows in cases:
+            with self.subTest(rows=rows):
+                axis = RecordingAxis()
+                shade_phases([axis], rows, 10.0)
+                self.assertEqual(axis.spans, [(0.0, 2.0)])
+
+    def test_markdown_table_cells_escape_delimiters_and_line_breaks(self):
+        self.assertEqual(show("worker|one" + chr(10) + "worker"), "worker\\|one worker")
 
     def test_unknown_memory_unit_fails_instead_of_mislabeling_data(self):
         with self.assertRaisesRegex(ValueError, "unsupported memory unit"):

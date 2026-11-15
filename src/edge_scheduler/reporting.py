@@ -14,12 +14,14 @@ import numpy as np
 from .inference.model_registry import PROJECT_ROOT
 
 
-def read_csv(path: Path) -> list[dict]:
+def read_csv(path: Path) -> list[dict[str, str]]:
+    """Read a UTF-8 CSV artifact without modifying the saved run."""
     with path.open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
 
 
-def numeric(value):
+def numeric(value: str | int | float | None) -> float | None:
+    """Convert an optional numeric field and reject non-finite measurements."""
     if value is None or value == "":
         return None
     value = float(value)
@@ -28,18 +30,24 @@ def numeric(value):
     return value
 
 
-def show(value):
+def show(value: object) -> str:
+    """Format one report cell and escape Markdown table delimiters."""
     if value is None or value == "":
         return "—"
-    return f"{value:.3f}" if isinstance(value, float) else str(value).replace("|", "\\|").replace("\n", " ")
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    return (str(value).replace("\\", "\\\\").replace("|", "\\|")
+            .replace("\r\n", " ").replace("\r", " ").replace("\n", " "))
 
 
-def table(headers, rows):
+def table(headers: list[str], rows: list[list[object]]) -> list[str]:
+    """Render rows as a Markdown table with stable column boundaries."""
     return ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |",
             *["| " + " | ".join(show(value) for value in row) + " |" for row in rows], ""]
 
 
 def memory_unit(config: dict) -> str:
+    """Return the unit recorded by the run, preserving legacy MiB metadata."""
     # Original saved runs used MiB, including configs predating unit metadata.
     if "memory_unit" not in config and config.get("schema_version", 1) >= 2:
         raise ValueError("memory_unit is required for schema version 2 or newer")
@@ -50,6 +58,7 @@ def memory_unit(config: dict) -> str:
 
 
 def select_run(run: str | None, logs_dir: Path) -> Path:
+    """Resolve an explicit run or the newest available latest-run pointer."""
     if run:
         directory = Path(run).expanduser().resolve()
         if not directory.is_dir():
@@ -69,17 +78,26 @@ def select_run(run: str | None, logs_dir: Path) -> Path:
     return directory
 
 
+def resource_timestamp(row: dict[str, str]) -> float | None:
+    """Return the best available sample time across current and legacy CSV schemas."""
+    timestamp = numeric(row.get("state_timestamp_s"))
+    return timestamp if timestamp is not None else numeric(row.get("timestamp_s"))
+
+
 def shade_phases(axes, resources, origin):
+    """Shade lifecycle phases using state timestamps or legacy sample timestamps."""
     segments = []
+    timestamps = []
     for row in resources:
-        timestamp = numeric(row.get("state_timestamp_s", row.get("timestamp_s")))
+        timestamp = resource_timestamp(row)
         if timestamp is None:
             continue
+        timestamps.append(timestamp)
         phase = row.get("phase", "")
         if not segments or segments[-1][0] != phase:
             segments.append((phase, timestamp - origin))
     colors = {"prepare": "#f5c870", "drain": "#b6d5ee", "shutdown": "#dddddd"}
-    end = max((float(row["state_timestamp_s"]) - origin for row in resources), default=0)
+    end = max((timestamp - origin for timestamp in timestamps), default=0)
     for index, (phase, start) in enumerate(segments):
         finish = segments[index + 1][1] if index + 1 < len(segments) else end
         if phase in colors:
@@ -88,6 +106,7 @@ def shade_phases(axes, resources, origin):
 
 
 def pipeline_report(plt, directory, config, summary, figures):
+    """Build the pipeline's Markdown summary and diagnostic time-series figures."""
     unit = memory_unit(config)
     jobs, resources = read_csv(directory / "jobs.csv"), read_csv(directory / "resources.csv")
     completed = [row for row in jobs if row["status"] == "COMPLETED"]
@@ -117,8 +136,9 @@ def pipeline_report(plt, directory, config, summary, figures):
         lines.extend([f"![{name}](figures/{name})", ""])
     fig, axis = plt.subplots(figsize=(10, 4))
     for name in ("incoming", "cpu", "gpu"):
-        points = [(float(row["state_timestamp_s"]) - origin,
-                   json.loads(row["queue_lengths_json"]).get(name)) for row in resources]
+        points = [(timestamp - origin, json.loads(row["queue_lengths_json"]).get(name))
+                  for row in resources
+                  if (timestamp := resource_timestamp(row)) is not None]
         points = [(x, y) for x, y in points if y is not None]
         if points:
             axis.step(*zip(*points), where="post", label=name)
@@ -167,13 +187,14 @@ def pipeline_report(plt, directory, config, summary, figures):
     save(fig, "resources.png")
     lines += ["## Measurement limits", "", "Prepare/warm-up is excluded from job timing. Resource plots include all phases, including negative time before the first accepted job. Queue curves use state timestamps; resource curves use hardware-sample timestamps.", "",
               "Missing metrics are gaps, not zero. Resource maxima are sampled observations, not absolute peaks. Sparse sampling can miss short queues or memory spikes. Small job counts do not support stable tail-percentile conclusions.", "",
-              "Both CPU/GPU backends are prepared even for single-device policies. A finite alternating batch is not a replay benchmark of four workload levels.", ""]
+              "Only backends selected by the scheduler are prepared; inactive backend objects are constructed but their inference sessions are not loaded. A finite alternating batch is not a replay benchmark of four workload levels.", ""]
     lines += table(["Component", "Diagnostics"], [[name, json.dumps(summary.get(name, {}), ensure_ascii=False)]
                                                 for name in ("controller", "collector", "monitor", "logger")])
     return lines
 
 
 def profiling_report(plt, directory, config, summary, figures):
+    """Build profiling tables and figures from saved calibration artifacts."""
     unit = memory_unit(config)
     rows = summary["profiles"]
     measurements = read_csv(directory / "measurements.csv")
@@ -231,6 +252,7 @@ def profiling_report(plt, directory, config, summary, figures):
 
 
 def generate_report(directory: Path) -> Path:
+    """Generate a report from existing artifacts without rerunning inference."""
     config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
     summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
     run_type = config.get("run_type")
@@ -258,7 +280,8 @@ def generate_report(directory: Path) -> Path:
     return output / "report.md"
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
+    """Select a saved run and generate its offline report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", default=os.environ.get("RUN") or None, help="explicit run directory; defaults to latest")
     parser.add_argument("--logs-dir", type=Path, default=PROJECT_ROOT / "logs")

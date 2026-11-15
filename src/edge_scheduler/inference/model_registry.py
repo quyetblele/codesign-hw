@@ -1,13 +1,40 @@
 """The two T03 models and repository-relative asset resolution."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
 
-# This module lives at <project>/src/edge_scheduler/inference/model_registry.py.
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+def resolve_project_root(
+    module_file: str | Path = __file__,
+    working_directory: str | Path | None = None,
+    configured_root: str | None = None,
+) -> Path:
+    """Find external model/input assets for source, editable and installed use.
+
+    EDGE_SCHEDULER_ROOT takes precedence. In a source checkout, discover the
+    repository by its models/ and inputs/ directories. In a regular install,
+    use the caller's working directory so assets can remain outside the wheel.
+    """
+    if configured_root:
+        root = Path(configured_root).expanduser().resolve()
+        if not root.is_dir():
+            raise NotADirectoryError(f"EDGE_SCHEDULER_ROOT is not a directory: {root}")
+        return root
+
+    for candidate in Path(module_file).expanduser().resolve().parents:
+        if (candidate / "models").is_dir() and (candidate / "inputs").is_dir():
+            return candidate
+
+    fallback = Path.cwd() if working_directory is None else Path(working_directory)
+    return fallback.expanduser().resolve()
+
+
+PROJECT_ROOT = resolve_project_root(
+    configured_root=os.environ.get("EDGE_SCHEDULER_ROOT")
+)
 INPUT_SHAPE = (1, 3, 224, 224)
 OUTPUT_SHAPE = (1, 1000)
 

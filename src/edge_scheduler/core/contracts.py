@@ -1,6 +1,7 @@
 """T04 contracts. Interfaces only: implementations belong to later tasks."""
 from __future__ import annotations
 from dataclasses import dataclass
+import math
 from enum import Enum
 from typing import Any, Protocol, TYPE_CHECKING, runtime_checkable
 from .models import Device, Job
@@ -29,6 +30,8 @@ class JobEvent:
     error: str | None = None
     input_ref: str | None = None
     scheduler_overhead_s: float | None = None
+    batch_collect_wait_s: float | None = None
+    batch_size: int | None = None
 
     def __post_init__(self) -> None:
         if not self.job_id or not self.model_id:
@@ -39,6 +42,16 @@ class JobEvent:
             raise ValueError("FAILED event requires error")
         if self.kind is EventKind.COMPLETED and self.error is not None:
             raise ValueError("COMPLETED event cannot include error")
+        if self.batch_collect_wait_s is not None and (
+            not isinstance(self.batch_collect_wait_s, (int, float))
+            or not math.isfinite(self.batch_collect_wait_s)
+            or self.batch_collect_wait_s < 0
+        ):
+            raise ValueError("batch collection wait must be finite and >= 0")
+        if self.batch_size is not None and (
+            type(self.batch_size) is not int or self.batch_size < 1
+        ):
+            raise ValueError("batch size must be an integer >= 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +67,8 @@ class WorkerMessage:
     timestamp_s: float
     output: Any = None
     error: str | None = None
+    batch_collect_wait_s: float = 0.0
+    batch_size: int = 1
 
     def __post_init__(self) -> None:
         if self.kind not in (EventKind.STARTED, EventKind.COMPLETED, EventKind.FAILED):
@@ -64,6 +79,12 @@ class WorkerMessage:
             raise ValueError("FAILED worker message requires error")
         if self.kind is EventKind.COMPLETED and self.error is not None:
             raise ValueError("COMPLETED message cannot include error")
+        if (not isinstance(self.batch_collect_wait_s, (int, float))
+                or not math.isfinite(self.batch_collect_wait_s)
+                or self.batch_collect_wait_s < 0):
+            raise ValueError("batch collection wait must be finite and >= 0")
+        if type(self.batch_size) is not int or self.batch_size < 1:
+            raise ValueError("batch size must be an integer >= 1")
 
 
 @runtime_checkable

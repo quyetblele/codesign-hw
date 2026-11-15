@@ -20,7 +20,10 @@ class LogTest(unittest.TestCase):
         self.path = Path(directory.name) / "resources.csv"
         self.sample = ResourceSample(1, 10, 9.99, 0.01, dict.fromkeys(METRICS),
                                      {"gpu_utilization_pct": "not_supported"},
-                                     workers=WorkerRegistry().snapshot())
+                                     workers=WorkerRegistry().snapshot(),
+                                     model_queue_stats={
+                                         "mobilenetv2": {"queue_depth": 2, "oldest_age_ms": 4.5}
+                                     })
 
     def test_schema_nulls_flush_close_and_no_overwrite(self):
         logger = ResourceCSVLogger(self.path)
@@ -34,6 +37,10 @@ class LogTest(unittest.TestCase):
         self.assertEqual(rows[0]["gpu_utilization_pct"], "")
         self.assertEqual(json.loads(rows[0]["errors_json"])["gpu_utilization_pct"], "not_supported")
         self.assertFalse(json.loads(rows[0]["workers_json"])["gpu"]["available"])
+        self.assertEqual(
+            json.loads(rows[0]["model_queue_stats_json"])["mobilenetv2"],
+            {"queue_depth": 2, "oldest_age_ms": 4.5},
+        )
         self.assertEqual(logger.stats["written_samples"], 1)
         with self.assertRaises(RuntimeError):
             logger.record_resource(self.sample)

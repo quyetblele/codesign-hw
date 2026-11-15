@@ -12,7 +12,7 @@ from .monitoring_models import METRICS, ResourceSample
 
 FIELDS = ("sequence", "timestamp_s", "sample_start_s", "sample_duration_s",
           "state_timestamp_s", "age_s", "stale", "phase") + METRICS + (
-              "workers_json", "queue_lengths_json", "errors_json",
+              "workers_json", "queue_lengths_json", "model_queue_stats_json", "errors_json",
           )
 
 
@@ -56,6 +56,9 @@ class ResourceCSVLogger:
         row.update(sample.values)
         row["workers_json"] = json.dumps({device.value: asdict(state) for device, state in sample.workers.items()})
         row["queue_lengths_json"] = json.dumps(dict(sample.queue_lengths))
+        row["model_queue_stats_json"] = json.dumps({
+            model_id: dict(stats) for model_id, stats in sample.model_queue_stats.items()
+        })
         row["errors_json"] = json.dumps(dict(sample.errors))
         return row
 

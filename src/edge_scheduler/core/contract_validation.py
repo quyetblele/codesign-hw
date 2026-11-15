@@ -2,7 +2,7 @@
 from __future__ import annotations
 from typing import Any
 from .models import Device, Job
-from .contracts import InferenceBackend, JobEvent, WorkerMessage
+from .contracts import InferenceBackend, JobEvent as JobEvent, WorkerMessage as WorkerMessage
 
 MODEL_IDS = frozenset({"mobilenetv2", "resnet50"})
 
