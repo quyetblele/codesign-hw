@@ -11,7 +11,7 @@ from typing import Mapping
 from ..core.models import Device
 
 
-@dataclass(slots=True)
+@dataclass
 class ServiceTimeProfile:
     """Measured mean inference time for each model/device pair."""
 
@@ -43,13 +43,17 @@ class ServiceTimeProfile:
         if algo_search is not None and algo_search not in {"EXHAUSTIVE", "HEURISTIC", "DEFAULT"}:
             raise ValueError("invalid cuda_cudnn_conv_algo_search profile metadata")
         packages = data.get("packages")
-        if packages is not None and (not isinstance(packages, dict) or any(
-            not isinstance(name, str) or (value is not None and not isinstance(value, str))
-            for name, value in packages.items()
-        )):
+        if packages is not None and (
+            not isinstance(packages, dict)
+            or any(
+                not isinstance(name, str) or (value is not None and not isinstance(value, str))
+                for name, value in packages.items()
+            )
+        ):
             raise ValueError("invalid runtime package profile metadata")
-        profile = cls(entries, cuda_tf32=cuda_tf32,
-                      cuda_cudnn_conv_algo_search=algo_search, packages=packages)
+        profile = cls(
+            entries, cuda_tf32=cuda_tf32, cuda_cudnn_conv_algo_search=algo_search, packages=packages
+        )
         for model, device in entries:
             profile.estimate(model, device)
         return profile
@@ -59,15 +63,13 @@ class ServiceTimeProfile:
         try:
             value = float(self.seconds[(model_id, device)])
         except KeyError as exc:
-            raise KeyError(
-                f"missing service-time profile for {model_id}/{device.value}"
-            ) from exc
+            raise KeyError(f"missing service-time profile for {model_id}/{device.value}") from exc
         if not math.isfinite(value) or value <= 0:
             raise ValueError("service time must be finite and > 0")
         return value
 
 
-@dataclass(slots=True)
+@dataclass
 class BatchServiceTimeProfile:
     """Measured GPU batch execution times, excluding the queue collection wait."""
 
@@ -95,8 +97,10 @@ class BatchServiceTimeProfile:
         preprocess_workers = data.get("gpu_preprocess_workers")
         if type(batch_size) is not int or batch_size < 2:
             raise ValueError("invalid profiled GPU batch size")
-        for name, value in (("gpu_workers", gpu_workers),
-                            ("gpu_preprocess_workers", preprocess_workers)):
+        for name, value in (
+            ("gpu_workers", gpu_workers),
+            ("gpu_preprocess_workers", preprocess_workers),
+        ):
             if type(value) is not int or value < 1:
                 raise ValueError(f"invalid {name} in batch profile")
         cuda_tf32 = data.get("cuda_tf32")
@@ -116,7 +120,11 @@ class BatchServiceTimeProfile:
                 raise ValueError("invalid model in batch profile")
             if type(row_batch) is not int or row_batch != batch_size:
                 raise ValueError("batch profile contains an unsupported batch size")
-            if row.get("status") != "passed" or type(row.get("samples")) is not int or row["samples"] < 3:
+            if (
+                row.get("status") != "passed"
+                or type(row.get("samples")) is not int
+                or row["samples"] < 3
+            ):
                 raise ValueError("batch profile has insufficient or incomplete measurements")
             key = (model_id, row_batch)
             if key in entries:
@@ -128,8 +136,14 @@ class BatchServiceTimeProfile:
         if hardware is not None and not isinstance(hardware, dict):
             raise ValueError("invalid hardware metadata in batch profile")
         profile = cls(
-            entries, batch_size, gpu_workers, preprocess_workers,
-            cuda_tf32, algo_search, packages, hardware,
+            entries,
+            batch_size,
+            gpu_workers,
+            preprocess_workers,
+            cuda_tf32,
+            algo_search,
+            packages,
+            hardware,
         )
         for model_id, size in entries:
             profile.estimate(model_id, size)

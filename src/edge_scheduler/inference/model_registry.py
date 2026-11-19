@@ -1,4 +1,5 @@
 """The two T03 models and repository-relative asset resolution."""
+
 from __future__ import annotations
 
 import os
@@ -32,9 +33,7 @@ def resolve_project_root(
     return fallback.expanduser().resolve()
 
 
-PROJECT_ROOT = resolve_project_root(
-    configured_root=os.environ.get("EDGE_SCHEDULER_ROOT")
-)
+PROJECT_ROOT = resolve_project_root(configured_root=os.environ.get("EDGE_SCHEDULER_ROOT"))
 INPUT_SHAPE = (1, 3, 224, 224)
 OUTPUT_SHAPE = (1, 1000)
 
@@ -46,10 +45,20 @@ class ModelSpec:
     output_shape: tuple[int, ...] = OUTPUT_SHAPE
 
 
-MODEL_REGISTRY = MappingProxyType({
-    "mobilenetv2": ModelSpec("models/mobilenetv2-12.onnx"),
-    "resnet50": ModelSpec("models/resnet50-v1-12.onnx"),
-})
+def _is_within_root(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+MODEL_REGISTRY = MappingProxyType(
+    {
+        "mobilenetv2": ModelSpec("models/mobilenetv2-12.onnx"),
+        "resnet50": ModelSpec("models/resnet50-v1-12.onnx"),
+    }
+)
 
 
 def repository_file(root: Path, reference: str) -> Path:
@@ -61,7 +70,7 @@ def repository_file(root: Path, reference: str) -> Path:
         raise ValueError("absolute file references are not allowed")
     root = root.resolve()
     resolved = (root / relative).resolve()
-    if not resolved.is_relative_to(root):
+    if not _is_within_root(resolved, root):
         raise ValueError(f"file reference escapes project root: {reference!r}")
     if not resolved.is_file():
         raise FileNotFoundError(f"file not found: {reference!r} (root: {root})")

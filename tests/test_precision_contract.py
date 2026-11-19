@@ -1,8 +1,10 @@
 """Precision metadata must agree across T11 calibration and T13 scheduling."""
+
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from edge_scheduler.artifacts import runtime_packages
 from edge_scheduler.core.models import Device
@@ -17,8 +19,10 @@ def fixture(path, tf32):
         "trace_enabled": False,
         "profiles": [
             {
-                "model_id": model, "device": device.value, "status": "passed",
-                "mean_service_s": 0.05 if device is Device.CPU else 0.01
+                "model_id": model,
+                "device": device.value,
+                "status": "passed",
+                "mean_service_s": 0.05 if device is Device.CPU else 0.01,
             }
             for model in ("mobilenetv2", "resnet50")
             for device in (Device.CPU, Device.GPU)
@@ -39,10 +43,16 @@ class PrecisionContractTest(unittest.TestCase):
         self.root = Path(temp.name)
 
     def arguments(self, profile, *opts):
-        return parse_args([
-            "--scheduler", "resource-aware", "--service-profile", str(profile),
-            "--no-gpu-telemetry", *opts
-        ])
+        return parse_args(
+            [
+                "--scheduler",
+                "resource-aware",
+                "--service-profile",
+                str(profile),
+                "--no-gpu-telemetry",
+                *opts,
+            ]
+        )
 
     def test_missing_precision_metadata_requires_new_profile(self):
         profile = fixture(self.root / "old.json", None)
@@ -81,13 +91,21 @@ class PrecisionContractTest(unittest.TestCase):
     def test_precision_matching_profile_is_accepted(self):
         profile = fixture(self.root / "tf32.json", True)
         args = self.arguments(profile, "--cuda-tf32")
-        pipeline = build_pipeline(args, self.root)
-        try:
-            self.assertTrue(pipeline.controller.scheduler.profile.cuda_tf32)
-            self.assertTrue(all(b.backend.use_tf32 for b in pipeline.backends.values()))
-        finally:
-            pipeline.collector.close()
-            pipeline.logger.close()
+        with patch("edge_scheduler.inference.onnx_backend.ort.__version__", "1.18.0"):
+            pipeline = build_pipeline(args, self.root)
+            try:
+                self.assertTrue(pipeline.controller.scheduler.profile.cuda_tf32)
+                self.assertTrue(all(b.backend.use_tf32 for b in pipeline.backends.values()))
+            finally:
+                pipeline.collector.close()
+                pipeline.logger.close()
+
+    def test_tf32_is_rejected_by_legacy_ort_runtime(self):
+        profile = fixture(self.root / "tf32-legacy.json", True)
+        args = self.arguments(profile, "--cuda-tf32")
+        with patch("edge_scheduler.inference.onnx_backend.ort.__version__", "1.16.3"):
+            with self.assertRaisesRegex(ValueError, "use_tf32 requires ONNX Runtime >= 1.18"):
+                build_pipeline(args, self.root)
 
 
 if __name__ == "__main__":

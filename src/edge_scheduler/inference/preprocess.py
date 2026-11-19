@@ -1,4 +1,7 @@
 """Shared T03 image preprocessing for both inference devices."""
+
+from __future__ import annotations
+
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +24,7 @@ def preprocess_image(image_path: str | Path) -> np.ndarray:
     else:
         new_height = RESIZE_SIZE
         new_width = round(width * RESIZE_SIZE / height)
-    image = image.resize((new_width, new_height), Image.Resampling.BILINEAR)
+    image = image.resize((new_width, new_height), getattr(Image, "Resampling", Image).BILINEAR)
     left = (new_width - IMAGE_SIZE) // 2
     top = (new_height - IMAGE_SIZE) // 2
     image = image.crop((left, top, left + IMAGE_SIZE, top + IMAGE_SIZE))

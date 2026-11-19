@@ -1,4 +1,5 @@
 """Portable deterministic versioned manifest for workload arrivals."""
+
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -10,7 +11,8 @@ MODEL_IDS = frozenset(("mobilenetv2", "resnet50"))
 PATTERNS = frozenset(("batch", "low", "medium", "high", "burst"))
 MAX_JOBS = 50000
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(frozen=True)
 class WorkloadItem:
     job_id: str
     model_id: str
@@ -22,7 +24,12 @@ class WorkloadItem:
             raise ValueError("empty job ID")
         if self.model_id not in MODEL_IDS:
             raise ValueError("unsupported model")
-        if not isinstance(self.input_ref, str) or not self.input_ref or "\\" in self.input_ref or "\x00" in self.input_ref:
+        if (
+            not isinstance(self.input_ref, str)
+            or not self.input_ref
+            or "\\" in self.input_ref
+            or "\x00" in self.input_ref
+        ):
             raise ValueError("invalid input path")
         path = PurePosixPath(self.input_ref)
         if path.is_absolute() or any(x in (".", "..") for x in self.input_ref.split("/")):
@@ -32,10 +39,15 @@ class WorkloadItem:
             raise ValueError("invalid arrival offset")
 
     def to_dict(self):
-        return dict(job_id=self.job_id, model_id=self.model_id, input_ref=self.input_ref,
-                    arrival_offset_s=float(self.arrival_offset_s))
+        return dict(
+            job_id=self.job_id,
+            model_id=self.model_id,
+            input_ref=self.input_ref,
+            arrival_offset_s=float(self.arrival_offset_s),
+        )
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(frozen=True)
 class WorkloadManifest:
     pattern: str
     seed: int
@@ -64,12 +76,21 @@ class WorkloadManifest:
             seen.add(item.job_id)
 
     def to_dict(self):
-        return dict(schema_version=self.schema_version, pattern=self.pattern,
-                    seed=self.seed, items=[x.to_dict() for x in self.items])
+        return dict(
+            schema_version=self.schema_version,
+            pattern=self.pattern,
+            seed=self.seed,
+            items=[x.to_dict() for x in self.items],
+        )
 
     def canonical_json(self):
-        return json.dumps(self.to_dict(), sort_keys=True, ensure_ascii=False,
-                          separators=(",", ":"), allow_nan=False)
+        return json.dumps(
+            self.to_dict(),
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
 
     @property
     def sha256(self):
@@ -93,7 +114,12 @@ class WorkloadManifest:
             raise ValueError("invalid manifest items")
         items = []
         for row in rows:
-            if not isinstance(row, dict) or set(row) != {"job_id", "model_id", "input_ref", "arrival_offset_s"}:
+            if not isinstance(row, dict) or set(row) != {
+                "job_id",
+                "model_id",
+                "input_ref",
+                "arrival_offset_s",
+            }:
                 raise ValueError("invalid manifest item fields")
             items.append(WorkloadItem(**row))
         return cls(raw["pattern"], raw["seed"], tuple(items), raw["schema_version"])

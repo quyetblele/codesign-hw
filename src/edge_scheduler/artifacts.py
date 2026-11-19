@@ -1,4 +1,7 @@
 """Run directories and discoverable metadata, independent of folder names."""
+
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -19,11 +22,18 @@ def new_run(output_dir: Path) -> Path:
 
 def mark_latest(directory: Path, run_type: str, status: str) -> None:
     config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
-    pointer = {"run_id": directory.name, "path": str(directory.resolve()),
-               "run_type": run_type, "status": status,
-               "started_at": config.get("started_at", directory.name)}
+    pointer = {
+        "run_id": directory.name,
+        "path": str(directory.resolve()),
+        "run_type": run_type,
+        "status": status,
+        "started_at": config.get("started_at", directory.name),
+    }
     targets = [directory.parent / "latest.json"]
-    if directory.parent in (PROJECT_ROOT / "logs" / "pipeline", PROJECT_ROOT / "logs" / "profiling"):
+    if directory.parent in (
+        PROJECT_ROOT / "logs" / "pipeline",
+        PROJECT_ROOT / "logs" / "profiling",
+    ):
         targets.append(PROJECT_ROOT / "logs" / "latest.json")
     for target in targets:
         with target.with_name(".latest.lock").open("a") as lock:
@@ -36,9 +46,18 @@ def mark_latest(directory: Path, run_type: str, status: str) -> None:
 
 
 RUNTIME_PACKAGES = (
-    "numpy", "Pillow", "onnxruntime-gpu", "psutil", "nvidia-ml-py", "matplotlib",
-    "nvidia-cuda-runtime-cu12", "nvidia-cuda-nvrtc-cu12", "nvidia-cublas-cu12",
-    "nvidia-cudnn-cu12", "nvidia-cufft-cu12", "nvidia-curand-cu12",
+    "numpy",
+    "Pillow",
+    "onnxruntime-gpu",
+    "psutil",
+    "nvidia-ml-py",
+    "matplotlib",
+    "nvidia-cuda-runtime-cu12",
+    "nvidia-cuda-nvrtc-cu12",
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12",
+    "nvidia-cufft-cu12",
+    "nvidia-curand-cu12",
     "nvidia-nvjitlink-cu12",
 )
 

@@ -6,7 +6,7 @@ from typing import Mapping, Protocol, Sequence
 from .models import Device, Job
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class WorkerState:
     """Read-only status snapshot for one backend worker."""
 
@@ -25,7 +25,7 @@ class WorkerState:
     collecting_job_count: int = 0
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ResourceSnapshot:
     """Read-only resource and worker telemetry consumed by schedulers."""
 
@@ -45,5 +45,4 @@ class Scheduler(Protocol):
         job: Job,
         queued_jobs: Mapping[Device | str, Sequence[Job]],
         snapshot: ResourceSnapshot | None = None,
-    ) -> Device:
-        ...
+    ) -> Device: ...

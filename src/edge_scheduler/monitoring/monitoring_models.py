@@ -1,4 +1,5 @@
 """Immutable telemetry and a state adapter for device and worker-pool scheduling."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -10,20 +11,27 @@ from typing import Mapping
 from ..core.interfaces import ResourceSnapshot, WorkerState
 from ..core.models import Device
 
-MIB = 1024 ** 2
+MIB = 1024**2
 MB = 1_000_000
 MEMORY_UNIT = "MB"
 SYSTEM_METRICS = (
-    "cpu_load_pct", "ram_total_mb", "ram_free_mb", "ram_used_pct",
-    "process_rss_mb", "process_cpu_pct",
+    "cpu_load_pct",
+    "ram_total_mb",
+    "ram_free_mb",
+    "ram_used_pct",
+    "process_rss_mb",
+    "process_cpu_pct",
 )
 GPU_METRICS = (
-    "gpu_memory_total_mb", "gpu_memory_used_mb", "gpu_memory_free_mb", "gpu_utilization_pct",
+    "gpu_memory_total_mb",
+    "gpu_memory_used_mb",
+    "gpu_memory_free_mb",
+    "gpu_utilization_pct",
 )
 METRICS = SYSTEM_METRICS + GPU_METRICS
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ProbeReading:
     values: Mapping[str, float | None]
     errors: Mapping[str, str] = field(default_factory=dict)
@@ -33,7 +41,7 @@ class ProbeReading:
         object.__setattr__(self, "errors", MappingProxyType(dict(self.errors)))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ResourceSample:
     sequence: int
     timestamp_s: float
@@ -63,9 +71,12 @@ class ResourceSample:
 
     def snapshot(self) -> ResourceSnapshot:
         return ResourceSnapshot(
-            self.timestamp_s, self.values.get("cpu_load_pct"),
-            self.values.get("ram_free_mb"), self.values.get("gpu_memory_free_mb"),
-            self.workers, self.worker_pools,
+            self.timestamp_s,
+            self.values.get("cpu_load_pct"),
+            self.values.get("ram_free_mb"),
+            self.values.get("gpu_memory_free_mb"),
+            self.workers,
+            self.worker_pools,
             self.state_timestamp_s if self.state_timestamp_s is not None else self.timestamp_s,
             self.model_queue_stats,
         )
@@ -91,10 +102,17 @@ class WorkerRegistry:
         key = self._worker_key(worker_id)
         with self._lock:
             self._states[device][key] = WorkerState(
-                device, True, estimated_remaining_known=True, worker_id=key)
+                device, True, estimated_remaining_known=True, worker_id=key
+            )
 
-    def set_collecting(self, device: Device, model_id: str, started_s: float,
-                       job_count: int, worker_id: str = "default") -> None:
+    def set_collecting(
+        self,
+        device: Device,
+        model_id: str,
+        started_s: float,
+        job_count: int,
+        worker_id: str = "default",
+    ) -> None:
         key = self._worker_key(worker_id)
         if not isinstance(model_id, str) or not model_id:
             raise ValueError("model_id must be non-empty")
@@ -107,13 +125,22 @@ class WorkerRegistry:
             if not state.available:
                 raise RuntimeError(f"worker {device.value}/{key} is not ready")
             self._states[device][key] = WorkerState(
-                device, True, collecting_model_id=model_id,
-                collecting_started_s=float(started_s), collecting_job_count=job_count,
+                device,
+                True,
+                collecting_model_id=model_id,
+                collecting_started_s=float(started_s),
+                collecting_job_count=job_count,
                 worker_id=key,
             )
 
-    def set_running(self, device: Device, model_id: str, started_s: float,
-                    worker_id: str = "default", batch_size: int = 1) -> None:
+    def set_running(
+        self,
+        device: Device,
+        model_id: str,
+        started_s: float,
+        worker_id: str = "default",
+        batch_size: int = 1,
+    ) -> None:
         key = self._worker_key(worker_id)
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be an integer >= 1")
@@ -122,8 +149,12 @@ class WorkerRegistry:
             if not state.available:
                 raise RuntimeError(f"worker {device.value}/{key} is not ready")
             self._states[device][key] = WorkerState(
-                device, True, running_model_id=model_id, running_started_s=started_s,
-                worker_id=key, running_batch_size=batch_size,
+                device,
+                True,
+                running_model_id=model_id,
+                running_started_s=started_s,
+                worker_id=key,
+                running_batch_size=batch_size,
             )
 
     def set_unavailable(self, device: Device, worker_id: str = "default") -> None:
@@ -138,12 +169,17 @@ class WorkerRegistry:
             for device, slots in self._states.items():
                 states = tuple(slots.values())
                 available = any(state.available for state in states)
-                active = [state for state in states
-                          if state.available and state.running_model_id is not None]
+                active = [
+                    state
+                    for state in states
+                    if state.available and state.running_model_id is not None
+                ]
                 if len(active) == 1:
                     current = active[0]
                     aggregate[device] = WorkerState(
-                        device, available, running_model_id=current.running_model_id,
+                        device,
+                        available,
+                        running_model_id=current.running_model_id,
                         estimated_remaining_s=current.estimated_remaining_s,
                         memory_free_mb=current.memory_free_mb,
                         running_started_s=current.running_started_s,
@@ -151,13 +187,13 @@ class WorkerRegistry:
                     )
                 else:
                     aggregate[device] = WorkerState(
-                        device, available, estimated_remaining_known=(len(active) == 0))
+                        device, available, estimated_remaining_known=(len(active) == 0)
+                    )
             return MappingProxyType(aggregate)
 
     def snapshot_pools(self) -> Mapping[Device, tuple[WorkerState, ...]]:
         """Return immutable per-worker slots for capacity-aware scheduling."""
         with self._lock:
-            return MappingProxyType({
-                device: tuple(slots.values())
-                for device, slots in self._states.items()
-            })
+            return MappingProxyType(
+                {device: tuple(slots.values()) for device, slots in self._states.items()}
+            )

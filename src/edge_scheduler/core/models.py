@@ -20,7 +20,7 @@ class Device(str, Enum):
     GPU = "gpu"
 
 
-@dataclass(slots=True)
+@dataclass
 class Job:
     job_id: str
     model_id: str

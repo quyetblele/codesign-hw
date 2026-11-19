@@ -30,10 +30,14 @@ class BackendUnitTest(unittest.TestCase):
         Image.new("RGB", (256, 256), "red").save(self.root / "input.png")
         self.sessions = []
         self.factory = self.enter_patch("InferenceSession", side_effect=self.make_session)
-        self.providers = self.enter_patch("get_available_providers", return_value=[
-            "CPUExecutionProvider", "CUDAExecutionProvider",
-        ])
-        self.preload = self.enter_patch("preload_dlls")
+        self.providers = self.enter_patch(
+            "get_available_providers",
+            return_value=[
+                "CPUExecutionProvider",
+                "CUDAExecutionProvider",
+            ],
+        )
+        self.preload = self.enter_patch("preload_dlls", create=True)
 
     def enter_patch(self, name, **kwargs):
         patcher = patch(f"edge_scheduler.inference.onnx_backend.ort.{name}", **kwargs)
@@ -47,13 +51,20 @@ class BackendUnitTest(unittest.TestCase):
         requested = kwargs["providers"][0]
         provider = requested if isinstance(requested, str) else requested[0]
         session.get_providers.return_value = [provider]
-        session.get_inputs.return_value = [SimpleNamespace(
-            name="input" if model_is_mobile else "data",
-            shape=["N", 3, 224, 224], type="tensor(float)",
-        )]
-        session.get_outputs.return_value = [SimpleNamespace(
-            name="scores", shape=["N", 1000], type="tensor(float)",
-        )]
+        session.get_inputs.return_value = [
+            SimpleNamespace(
+                name="input" if model_is_mobile else "data",
+                shape=["N", 3, 224, 224],
+                type="tensor(float)",
+            )
+        ]
+        session.get_outputs.return_value = [
+            SimpleNamespace(
+                name="scores",
+                shape=["N", 1000],
+                type="tensor(float)",
+            )
+        ]
         session.run.return_value = [np.zeros((1, 1000), dtype=np.float32)]
         session.end_profiling.return_value = str(self.root / f"{len(self.sessions)}.json")
         self.sessions.append(session)
@@ -112,20 +123,25 @@ class BackendUnitTest(unittest.TestCase):
 
     def test_gpu_prepare_warms_configured_max_batch_shape(self):
         original_factory = self.factory.side_effect
+
         def dynamic_factory(path, **kwargs):
             session = original_factory(path, **kwargs)
+
             def dynamic_output(_names, feeds):
                 batch_size = next(iter(feeds.values())).shape[0]
                 return [np.zeros((batch_size, 1000), dtype=np.float32)]
+
             session.run.side_effect = dynamic_output
             return session
+
         self.factory.side_effect = dynamic_factory
         backend = self.backend(GPUBackend, batch_warmup_size=3)
         backend.prepare()
         self.assertEqual(len(self.sessions), 4)
         for session, expected_size in zip(self.sessions, (1, 3, 1, 3)):
-            sizes = [next(iter(call.args[1].values())).shape[0]
-                     for call in session.run.call_args_list]
+            sizes = [
+                next(iter(call.args[1].values())).shape[0] for call in session.run.call_args_list
+            ]
             self.assertEqual(sizes, [expected_size])
         self.assertEqual(set(backend.session_providers), set(MODEL_REGISTRY))
         self.assertEqual(set(backend.batch_session_providers), set(MODEL_REGISTRY))
@@ -134,21 +150,24 @@ class BackendUnitTest(unittest.TestCase):
 
     def test_batch_inference_uses_dedicated_session_and_single_path_stays_separate(self):
         original_factory = self.factory.side_effect
+
         def dynamic_factory(path, **kwargs):
             session = original_factory(path, **kwargs)
+
             def dynamic_output(_names, feeds):
                 batch_size = next(iter(feeds.values())).shape[0]
                 return [np.zeros((batch_size, 1000), dtype=np.float32)]
+
             session.run.side_effect = dynamic_output
             return session
+
         self.factory.side_effect = dynamic_factory
         backend = self.backend(GPUBackend, batch_warmup_size=3)
         backend.prepare()
         single_session, batch_session = self.sessions[:2]
         single_calls = single_session.run.call_count
         batch_calls = batch_session.run.call_count
-        outputs = backend.infer_batch(
-            "mobilenetv2", ["input.png", "input.png", "input.png"])
+        outputs = backend.infer_batch("mobilenetv2", ["input.png", "input.png", "input.png"])
         self.assertEqual([value.shape for value in outputs], [(1, 1000)] * 3)
         self.assertEqual(single_session.run.call_count, single_calls)
         self.assertEqual(batch_session.run.call_count, batch_calls + 1)
@@ -163,19 +182,22 @@ class BackendUnitTest(unittest.TestCase):
 
     def test_parallel_batch_preprocessing_executor_lifecycle(self):
         original_factory = self.factory.side_effect
+
         def dynamic_factory(path, **kwargs):
             session = original_factory(path, **kwargs)
+
             def dynamic_output(_names, feeds):
                 batch_size = next(iter(feeds.values())).shape[0]
                 return [np.zeros((batch_size, 1000), dtype=np.float32)]
+
             session.run.side_effect = dynamic_output
             return session
+
         self.factory.side_effect = dynamic_factory
         backend = self.backend(GPUBackend, batch_warmup_size=3, preprocess_workers=2)
         backend.prepare()
         self.assertIsNotNone(backend._preprocess_executor)
-        outputs = backend.infer_batch(
-            "mobilenetv2", ["input.png", "input.png", "input.png"])
+        outputs = backend.infer_batch("mobilenetv2", ["input.png", "input.png", "input.png"])
         self.assertEqual([value.shape for value in outputs], [(1, 1000)] * 3)
         backend.close()
         self.assertIsNone(backend._preprocess_executor)
@@ -211,6 +233,7 @@ class BackendUnitTest(unittest.TestCase):
             session = self.make_session(path, **kwargs)
             session.get_providers.return_value = ["CPUExecutionProvider"]
             return session
+
         self.factory.side_effect = cpu_only
         backend = self.backend(GPUBackend)
         with self.assertRaisesRegex(RuntimeError, "fallback rejected"):
@@ -223,6 +246,7 @@ class BackendUnitTest(unittest.TestCase):
             if "resnet" in path:
                 raise RuntimeError("broken second model")
             return self.make_session(path, **kwargs)
+
         self.factory.side_effect = failing
         backend = self.backend(profile_dir=self.root / "profiles")
         with self.assertRaisesRegex(RuntimeError, "broken second model"):
@@ -242,16 +266,22 @@ class BackendUnitTest(unittest.TestCase):
         self.factory.assert_not_called()
 
     def test_bad_metadata_is_rejected(self):
-        for shape, dtype in (([1, 224, 224, 3], "tensor(float)"),
-                             ([1, 3, 224, 224], "tensor(double)")):
+        for shape, dtype in (
+            ([1, 224, 224, 3], "tensor(float)"),
+            ([1, 3, 224, 224], "tensor(double)"),
+        ):
+
             def malformed(path, **kwargs):
                 session = self.make_session(path, **kwargs)
                 session.get_inputs.return_value[0].shape = shape
                 session.get_inputs.return_value[0].type = dtype
                 return session
+
             self.factory.side_effect = malformed
             backend = self.backend()
-            with self.subTest(shape=shape, dtype=dtype), self.assertRaisesRegex(RuntimeError, "invalid"):
+            with self.subTest(shape=shape, dtype=dtype), self.assertRaisesRegex(
+                RuntimeError, "invalid"
+            ):
                 backend.prepare()
             self.assertFalse(backend.ready)
 
@@ -283,24 +313,78 @@ class BackendUnitTest(unittest.TestCase):
     def test_cuda_precision_provider_setting_is_explicit(self):
         backend = self.backend(GPUBackend)
         backend.prepare()
+        import edge_scheduler.inference.onnx_backend as backend_module
+
         requested = [call.kwargs["providers"][0][1] for call in self.factory.call_args_list]
-        self.assertTrue(all(options["use_tf32"] == 0 for options in requested))
-        self.assertTrue(all(options["cudnn_conv_algo_search"] == "EXHAUSTIVE" for options in requested))
+        for options in requested:
+            if backend_module._ort_version_at_least(1, 18):
+                self.assertEqual(options["use_tf32"], 0)
+            else:
+                self.assertNotIn("use_tf32", options)
+            self.assertEqual(options["cudnn_conv_algo_search"], "EXHAUSTIVE")
         backend.close()
 
         self.factory.reset_mock()
-        tf32_backend = self.backend(GPUBackend, use_tf32=True)
-        tf32_backend.prepare()
+        import edge_scheduler.inference.onnx_backend as backend_module
+
+        if backend_module._ort_version_at_least(1, 18):
+            tf32_backend = self.backend(GPUBackend, use_tf32=True)
+            tf32_backend.prepare()
+            requested = [call.kwargs["providers"][0][1] for call in self.factory.call_args_list]
+            self.assertTrue(all(options["use_tf32"] == 1 for options in requested))
+        else:
+            with self.assertRaisesRegex(ValueError, "use_tf32 requires ONNX Runtime >= 1.18"):
+                self.backend(GPUBackend, use_tf32=True)
+
+    def test_legacy_ort_api_omits_newer_session_and_tf32_options(self):
+        import edge_scheduler.inference.onnx_backend as backend_module
+
+        backend = self.backend(GPUBackend)
+        original_factory = self.factory.side_effect
+
+        def legacy_factory(path, sess_options=None, providers=None):
+            return original_factory(path, sess_options=sess_options, providers=providers)
+
+        preload = backend_module.ort.preload_dlls
+        delattr(backend_module.ort, "preload_dlls")
+        try:
+            with patch.object(backend_module.ort, "__version__", "1.10.0"), patch.object(
+                backend_module.ort, "InferenceSession", new=legacy_factory
+            ):
+                backend.prepare()
+        finally:
+            backend_module.ort.preload_dlls = preload
+
+        self.preload.assert_not_called()
         requested = [call.kwargs["providers"][0][1] for call in self.factory.call_args_list]
-        self.assertTrue(all(options["use_tf32"] == 1 for options in requested))
+        self.assertTrue(all("use_tf32" not in options for options in requested))
+        self.assertEqual(len(self.sessions), 2)
+        for session in self.sessions:
+            session.disable_fallback.assert_called_once()
+
+    def test_legacy_ort_rejects_unsupported_explicit_tf32_setting(self):
+        import edge_scheduler.inference.onnx_backend as backend_module
+
+        with patch.object(backend_module.ort, "__version__", "1.16.3"):
+            with self.assertRaisesRegex(ValueError, "use_tf32 requires ONNX Runtime >= 1.18"):
+                self.backend(GPUBackend, preload_cuda=False, use_tf32=True)
 
     def test_gpu_run_failure_is_not_retried_on_cpu(self):
         backend = self.backend(GPUBackend, device_id=2)
         backend.prepare()
         self.preload.assert_called_once()
-        self.assertEqual(self.factory.call_args.kwargs["providers"][0],
-                         ("CUDAExecutionProvider", {"device_id": 2, "use_tf32": 0,
-                                                  "cudnn_conv_algo_search": "EXHAUSTIVE"}))
+        import edge_scheduler.inference.onnx_backend as backend_module
+
+        expected_options = {
+            "device_id": 2,
+            "cudnn_conv_algo_search": "EXHAUSTIVE",
+        }
+        if backend_module._ort_version_at_least(1, 18):
+            expected_options["use_tf32"] = 0
+        self.assertEqual(
+            self.factory.call_args.kwargs["providers"][0],
+            ("CUDAExecutionProvider", expected_options),
+        )
         session = self.sessions[0]
         count = session.run.call_count
         session.run.side_effect = RuntimeError("CUDA device lost")
@@ -313,8 +397,12 @@ class BackendUnitTest(unittest.TestCase):
     def test_invalid_output_is_rejected(self):
         backend = self.backend()
         backend.prepare()
-        for output in (np.zeros((1, 999), np.float32), np.zeros((1, 1000), np.float64),
-                       np.full((1, 1000), np.nan, np.float32), "invalid"):
+        for output in (
+            np.zeros((1, 999), np.float32),
+            np.zeros((1, 1000), np.float64),
+            np.full((1, 1000), np.nan, np.float32),
+            "invalid",
+        ):
             self.sessions[0].run.return_value = [output]
             with self.subTest(output_type=type(output)), self.assertRaises(RuntimeError):
                 backend.infer("mobilenetv2", "input.png")
@@ -331,9 +419,14 @@ class BackendUnitTest(unittest.TestCase):
         backend.close()
 
     def test_invalid_configuration(self):
-        for options in ({"warmup_runs": 0}, {"intra_op_num_threads": 0},
-                        {"device_id": -1}, {"warmup_runs": True}, {"use_tf32": 1},
-                         {"cudnn_conv_algo_search": "UNKNOWN"}):
+        for options in (
+            {"warmup_runs": 0},
+            {"intra_op_num_threads": 0},
+            {"device_id": -1},
+            {"warmup_runs": True},
+            {"use_tf32": 1},
+            {"cudnn_conv_algo_search": "UNKNOWN"},
+        ):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 CPUBackend(**options)
 
@@ -342,11 +435,16 @@ class BackendUnitTest(unittest.TestCase):
         events = [
             {"cat": "Session", "args": {"provider": "CUDAExecutionProvider"}},
             {"cat": "Node", "args": {"provider": "CPUExecutionProvider", "op_name": "Conv"}},
-            {"cat": "Node", "args": {"provider": "CUDAExecutionProvider", "op_name": "MemcpyFromHost"}},
+            {
+                "cat": "Node",
+                "args": {"provider": "CUDAExecutionProvider", "op_name": "MemcpyFromHost"},
+            },
         ]
         path.write_text(json.dumps(events))
         self.assertFalse(summarize_profile(path)["cuda_compute_verified"])
-        events.append({"cat": "Node", "args": {"provider": "CUDAExecutionProvider", "op_name": "Conv"}})
+        events.append(
+            {"cat": "Node", "args": {"provider": "CUDAExecutionProvider", "op_name": "Conv"}}
+        )
         path.write_text(json.dumps(events))
         self.assertTrue(summarize_profile(path)["cuda_compute_verified"])
 

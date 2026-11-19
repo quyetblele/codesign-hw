@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from threading import Event
 
 
-@dataclass(slots=True)
+@dataclass
 class ShutdownController:
     stop_accepting: Event
     force_stop: Event

@@ -3,19 +3,19 @@
 Workers execute assigned jobs and publish messages. They never mutate Job state;
 the Controller remains the single owner of lifecycle transitions.
 """
+
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
 from queue import Empty, Queue
 from threading import Event
-from typing import Any
+from typing import Any, Callable, Tuple
 
 from ..core.contracts import EventKind, WorkerMessage
 from ..core.models import Device, Job
 
 
-WaitPolicy = Callable[[Job, tuple[Job, ...], float, float], float]
+WaitPolicy = Callable[[Job, Tuple[Job, ...], float, float], float]
 CollectCallback = Callable[[str, int, float], None]
 BatchFinishedCallback = Callable[[Job, float, int], None]
 
@@ -88,14 +88,16 @@ class WorkerLoop:
                 if full_batch:
                     batch_size = len(jobs)
                     for job in jobs:
-                        self.messages.put(WorkerMessage(
-                            EventKind.STARTED,
-                            job.job_id,
-                            self.device,
-                            time.monotonic(),
-                            batch_collect_wait_s=collect_wait_s,
-                            batch_size=batch_size,
-                        ))
+                        self.messages.put(
+                            WorkerMessage(
+                                EventKind.STARTED,
+                                job.job_id,
+                                self.device,
+                                time.monotonic(),
+                                batch_collect_wait_s=collect_wait_s,
+                                batch_size=batch_size,
+                            )
+                        )
                     try:
                         outputs = self.backend.infer_batch(
                             jobs[0].model_id,
@@ -117,15 +119,19 @@ class WorkerLoop:
                         outcomes = []
                         for job in jobs:
                             try:
-                                outcomes.append((
-                                    True,
-                                    self.backend.infer(job.model_id, job.input_ref),
-                                ))
+                                outcomes.append(
+                                    (
+                                        True,
+                                        self.backend.infer(job.model_id, job.input_ref),
+                                    )
+                                )
                             except Exception as exc:
-                                outcomes.append((
-                                    False,
-                                    str(exc) or type(exc).__name__,
-                                ))
+                                outcomes.append(
+                                    (
+                                        False,
+                                        str(exc) or type(exc).__name__,
+                                    )
+                                )
                     except Exception as exc:
                         # Session/runtime failures affect the whole batch.
                         # Do not retry a failed GPU session item by item.
@@ -134,59 +140,69 @@ class WorkerLoop:
 
                     for job, (succeeded, value) in zip(jobs, outcomes):
                         if succeeded:
-                            self.messages.put(WorkerMessage(
-                                EventKind.COMPLETED,
-                                job.job_id,
-                                self.device,
-                                time.monotonic(),
-                                output=value,
-                                batch_collect_wait_s=collect_wait_s,
-                                batch_size=batch_size,
-                            ))
+                            self.messages.put(
+                                WorkerMessage(
+                                    EventKind.COMPLETED,
+                                    job.job_id,
+                                    self.device,
+                                    time.monotonic(),
+                                    output=value,
+                                    batch_collect_wait_s=collect_wait_s,
+                                    batch_size=batch_size,
+                                )
+                            )
                         else:
-                            self.messages.put(WorkerMessage(
-                                EventKind.FAILED,
-                                job.job_id,
-                                self.device,
-                                time.monotonic(),
-                                error=value,
-                                batch_collect_wait_s=collect_wait_s,
-                                batch_size=batch_size,
-                            ))
+                            self.messages.put(
+                                WorkerMessage(
+                                    EventKind.FAILED,
+                                    job.job_id,
+                                    self.device,
+                                    time.monotonic(),
+                                    error=value,
+                                    batch_collect_wait_s=collect_wait_s,
+                                    batch_size=batch_size,
+                                )
+                            )
                         terminal_sent.add(job.job_id)
                 else:
                     for job in jobs:
                         # Partial collections execute serially as individual jobs,
                         # keeping STARTED/COMPLETED timestamps truthful.
-                        self.messages.put(WorkerMessage(
-                            EventKind.STARTED,
-                            job.job_id,
-                            self.device,
-                            time.monotonic(),
-                            batch_collect_wait_s=collect_wait_s,
-                            batch_size=1,
-                        ))
+                        self.messages.put(
+                            WorkerMessage(
+                                EventKind.STARTED,
+                                job.job_id,
+                                self.device,
+                                time.monotonic(),
+                                batch_collect_wait_s=collect_wait_s,
+                                batch_size=1,
+                            )
+                        )
                         try:
                             output = self.backend.infer(job.model_id, job.input_ref)
-                            self.messages.put(WorkerMessage(
-                                EventKind.COMPLETED,
-                                job.job_id,
-                                self.device,
-                                time.monotonic(),
-                                output=output,
-                                batch_collect_wait_s=collect_wait_s,
-                                batch_size=1,
-                            ))
+                            self.messages.put(
+                                WorkerMessage(
+                                    EventKind.COMPLETED,
+                                    job.job_id,
+                                    self.device,
+                                    time.monotonic(),
+                                    output=output,
+                                    batch_collect_wait_s=collect_wait_s,
+                                    batch_size=1,
+                                )
+                            )
                         except Exception as exc:
-                            self.messages.put(WorkerMessage(
-                                EventKind.FAILED,
-                                job.job_id,
-                                self.device,
-                                time.monotonic(),
-                                error=str(exc) or type(exc).__name__,
-                                batch_collect_wait_s=collect_wait_s,
-                                batch_size=1,
-                            ))
+                            self.messages.put(
+                                WorkerMessage(
+                                    EventKind.FAILED,
+                                    job.job_id,
+                                    self.device,
+                                    time.monotonic(),
+                                    error=str(exc) or type(exc).__name__,
+                                    batch_collect_wait_s=collect_wait_s,
+                                    batch_size=1,
+                                )
+                            )
                         terminal_sent.add(job.job_id)
             except Exception as exc:
                 # Unexpected worker errors still produce one terminal message
@@ -194,15 +210,17 @@ class WorkerLoop:
                 error = str(exc) or type(exc).__name__
                 for job in jobs:
                     if job.job_id not in terminal_sent:
-                        self.messages.put(WorkerMessage(
-                            EventKind.FAILED,
-                            job.job_id,
-                            self.device,
-                            time.monotonic(),
-                            error=error,
-                            batch_collect_wait_s=collect_wait_s,
-                            batch_size=(len(jobs) if full_batch else 1),
-                        ))
+                        self.messages.put(
+                            WorkerMessage(
+                                EventKind.FAILED,
+                                job.job_id,
+                                self.device,
+                                time.monotonic(),
+                                error=error,
+                                batch_collect_wait_s=collect_wait_s,
+                                batch_size=(len(jobs) if full_batch else 1),
+                            )
+                        )
                         terminal_sent.add(job.job_id)
             finally:
                 for _ in jobs:

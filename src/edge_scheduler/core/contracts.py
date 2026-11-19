@@ -1,4 +1,5 @@
 """T04 contracts. Interfaces only: implementations belong to later tasks."""
+
 from __future__ import annotations
 from dataclasses import dataclass
 import math
@@ -19,7 +20,7 @@ class EventKind(str, Enum):
     FAILED = "FAILED"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class JobEvent:
     kind: EventKind
     job_id: str
@@ -54,13 +55,14 @@ class JobEvent:
             raise ValueError("batch size must be an integer >= 1")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class WorkerMessage:
     """WorkerLoop -> Controller. Controller alone mutates Job state.
 
     output contains the full inference result only for COMPLETED; JobEvent
     carries only summary fields and can be logged efficiently.
     """
+
     kind: EventKind
     job_id: str
     device: Device
@@ -79,9 +81,11 @@ class WorkerMessage:
             raise ValueError("FAILED worker message requires error")
         if self.kind is EventKind.COMPLETED and self.error is not None:
             raise ValueError("COMPLETED message cannot include error")
-        if (not isinstance(self.batch_collect_wait_s, (int, float))
-                or not math.isfinite(self.batch_collect_wait_s)
-                or self.batch_collect_wait_s < 0):
+        if (
+            not isinstance(self.batch_collect_wait_s, (int, float))
+            or not math.isfinite(self.batch_collect_wait_s)
+            or self.batch_collect_wait_s < 0
+        ):
             raise ValueError("batch collection wait must be finite and >= 0")
         if type(self.batch_size) is not int or self.batch_size < 1:
             raise ValueError("batch size must be an integer >= 1")
@@ -95,6 +99,7 @@ class InferenceBackend(Protocol):
     prepare performs model load/warmup; infer includes preprocessing and ONNX;
     close frees resources. Raise exceptions for errors; no silent CPU fallback.
     """
+
     @property
     def device(self) -> Device: ...
 
@@ -111,6 +116,7 @@ class ResourceMonitor(Protocol):
 @runtime_checkable
 class ResourceSampleSink(Protocol):
     """Resource stream; MetricsCollector.record still takes JobEvent."""
+
     def record_resource(self, sample: ResourceSample) -> None: ...
 
 
@@ -124,6 +130,7 @@ class MetricsCollector(Protocol):
 @runtime_checkable
 class ControllerPort(Protocol):
     """Entry boundary; concrete orchestration implementation belongs to T07."""
+
     def submit(self, job: Job) -> None: ...
     def handle_worker_message(self, message: WorkerMessage) -> None: ...
     def request_shutdown(self) -> None: ...

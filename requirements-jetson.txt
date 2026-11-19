@@ -1,0 +1,22 @@
+# Jetson Nano / JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell sm_53
+# Install inside an isolated CPython 3.8 virtual environment; never replace system Python.
+# Install a Jetson Zoo ONNX Runtime wheel only when its JetPack, CPython 3.8, aarch64,
+# CUDA/cuDNN versions AND CUDA code image (sm_53) match this exact Nano.
+# Matrix: https://elinux.org/Jetson_Zoo#ONNX_Runtime
+# Install the verified wheel after this file with:
+#   python -m pip install --no-deps /path/to/onnxruntime_gpu-...-cp38-cp38-linux_aarch64.whl
+# --no-deps preserves the pinned NumPy; reinstalling an unpinned NumPy can break the app.
+# IMPORTANT: the CP38 ORT 1.11.0 Jetson Zoo wheel audited for this task showed compute_72
+# markers and no compute_53 evidence. Do NOT assume it works on Nano.
+# Official CUDA 10.2 compatibility maps to ORT 1.5-1.6; if no sm_53 Nano wheel exists,
+# a Nano-native ORT CUDA build is required. Do not install generic PyPI GPU wheels.
+# Never install nvidia-*-cu12 or nvidia-ml-py on JetPack 4; use Tegra sysfs for GPU load.
+
+numpy==1.24.4
+Pillow==10.4.0
+psutil==6.1.1
+matplotlib==3.7.5
+protobuf==3.20.3
+flatbuffers==2.0.7
+sympy==1.13.3
+packaging<25

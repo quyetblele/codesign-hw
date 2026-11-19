@@ -1,4 +1,5 @@
 """Deterministic queue-aware batching decisions for edge inference workers."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ from typing import Sequence
 from ..core.models import Job
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ArrivalEstimate:
     interval_s: float | None
     samples: int
@@ -23,15 +24,19 @@ class PerModelArrivalEstimator:
     contaminate the estimate. Live requests use monotonic acceptance times.
     """
 
-    def __init__(self, *, alpha: float = 0.25,
-                 min_live_interval_s: float = 0.0005) -> None:
-        if not isinstance(alpha, (int, float)) or isinstance(alpha, bool) or not (
-            math.isfinite(alpha) and 0 < alpha <= 1
+    def __init__(self, *, alpha: float = 0.25, min_live_interval_s: float = 0.0005) -> None:
+        if (
+            not isinstance(alpha, (int, float))
+            or isinstance(alpha, bool)
+            or not (math.isfinite(alpha) and 0 < alpha <= 1)
         ):
             raise ValueError("alpha must be finite and in (0, 1]")
-        if not isinstance(min_live_interval_s, (int, float)) or isinstance(
-            min_live_interval_s, bool
-        ) or not math.isfinite(min_live_interval_s) or min_live_interval_s < 0:
+        if (
+            not isinstance(min_live_interval_s, (int, float))
+            or isinstance(min_live_interval_s, bool)
+            or not math.isfinite(min_live_interval_s)
+            or min_live_interval_s < 0
+        ):
             raise ValueError("min_live_interval_s must be finite and >= 0")
         self.alpha = float(alpha)
         self.min_live_interval_s = float(min_live_interval_s)
@@ -50,13 +55,15 @@ class PerModelArrivalEstimator:
             if job.arrival_schedule_provided:
                 value = float(job.arrival_offset_s)
                 previous = self._last_manifest_offset.get(model_id)
-                if (math.isfinite(value) and value >= 0 and previous is not None
-                        and value > previous):
+                if (
+                    math.isfinite(value)
+                    and value >= 0
+                    and previous is not None
+                    and value > previous
+                ):
                     interval = value - previous
                     source = "manifest"
-                if math.isfinite(value) and value >= 0 and (
-                    previous is None or value > previous
-                ):
+                if math.isfinite(value) and value >= 0 and (previous is None or value > previous):
                     self._last_manifest_offset[model_id] = value
             else:
                 value = float(job.arrival_time)
@@ -66,20 +73,15 @@ class PerModelArrivalEstimator:
                     if candidate >= self.min_live_interval_s:
                         interval = candidate
                         source = "observed"
-                if math.isfinite(value) and (
-                    previous is None or value > previous
-                ):
+                if math.isfinite(value) and (previous is None or value > previous):
                     self._last_live_arrival[model_id] = value
 
             if interval is not None and math.isfinite(interval) and interval > 0:
                 old = self._interval_ema.get(model_id)
                 self._interval_ema[model_id] = (
-                    interval if old is None
-                    else self.alpha * interval + (1.0 - self.alpha) * old
+                    interval if old is None else self.alpha * interval + (1.0 - self.alpha) * old
                 )
-                self._interval_samples[model_id] = (
-                    self._interval_samples.get(model_id, 0) + 1
-                )
+                self._interval_samples[model_id] = self._interval_samples.get(model_id, 0) + 1
                 self._interval_source[model_id] = source or "unknown"
 
     def estimate(self, model_id: str) -> ArrivalEstimate:
@@ -91,7 +93,7 @@ class PerModelArrivalEstimator:
             )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class BatchWaitDecision:
     wait_s: float
     reason: str
@@ -115,20 +117,22 @@ class AdaptiveBatchWaitPolicy:
         self.estimator = estimator
         self.batch_size = batch_size
 
-    def decide(self, first_job: Job, queued_jobs: Sequence[Job],
-               now_s: float, max_wait_s: float) -> BatchWaitDecision:
+    def decide(
+        self, first_job: Job, queued_jobs: Sequence[Job], now_s: float, max_wait_s: float
+    ) -> BatchWaitDecision:
         if not math.isfinite(now_s) or now_s < 0:
             raise ValueError("now_s must be finite and >= 0")
-        if (not isinstance(max_wait_s, (int, float))
-                or isinstance(max_wait_s, bool)
-                or not math.isfinite(max_wait_s) or max_wait_s < 0):
+        if (
+            not isinstance(max_wait_s, (int, float))
+            or isinstance(max_wait_s, bool)
+            or not math.isfinite(max_wait_s)
+            or max_wait_s < 0
+        ):
             raise ValueError("max_wait_s must be finite and >= 0")
         if not isinstance(queued_jobs, (tuple, list)):
             raise ValueError("queued_jobs must be a tuple or list")
 
-        same_model = sum(
-            1 for job in queued_jobs if job.model_id == first_job.model_id
-        )
+        same_model = sum(1 for job in queued_jobs if job.model_id == first_job.model_id)
         missing = max(0, self.batch_size - 1 - same_model)
         dispatch_time = first_job.dispatch_time
         age = (
@@ -140,7 +144,8 @@ class AdaptiveBatchWaitPolicy:
         estimate = self.estimator.estimate(first_job.model_id)
         predicted = (
             missing * estimate.interval_s
-            if missing > 0 and estimate.interval_s is not None else None
+            if missing > 0 and estimate.interval_s is not None
+            else None
         )
 
         if missing == 0:
