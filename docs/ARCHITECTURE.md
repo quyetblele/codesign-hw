@@ -62,29 +62,33 @@ The controller owns authoritative job state. Worker threads report results throu
 
 | Package/module | Responsibility | Should not own |
 |---|---|---|
-| `core/` | Domain types, protocols and validation contracts | Threads, ONNX sessions, file output |
-| `workload/` | Workload generation, manifest validation and replay | Device scheduling or inference |
+| `artifacts.py` | Timestamped run directories, `latest.json` pointers, runtime package metadata | Running inference or scheduling |
+| `core/` | Domain types, protocols and validation contracts (`models`, `interfaces`, `contracts`, `contract_validation`) | Threads, ONNX sessions, file output |
+| `workload/` | Workload generation, manifest validation and replay (`generator`, `manifest`, `replay`) | Device scheduling or inference |
 | `runtime/queues.py` | Pending jobs and same-model batch collection | Selecting CPU versus GPU |
 | `runtime/schedulers.py` | Basic policies and public compatibility exports | Worker lifecycle |
 | `runtime/worker_loop.py` | Execute assigned jobs and publish worker messages | Mutating Job lifecycle state |
 | `runtime/service_profiles.py` | Validated measured service-time profiles | Live queue mutation |
 | `runtime/resource_aware.py` | CPU/GPU ETA and batch-aware policy | Starting or stopping workers |
+| `runtime/adaptive_batching.py` | Per-model arrival EMA and opt-in adaptive batch wait | Direct queue/session mutation |
 | `runtime/controller.py` | Dispatch, Job state, message reconciliation, worker lifecycle and drain | Model-specific tensor preprocessing |
 | `runtime/backend_adapter.py` | Connect backend execution with worker telemetry | Scheduling policy |
-| `inference/` | Preprocessing, ONNX session management, inference and verification | Job queue ownership |
-| `monitoring/` | Resource probes, sampling, worker registry and resource CSV | Completing jobs |
-| `runtime/metrics_collector.py` | Persist lifecycle events and job metrics | Hardware probing |
-| `reporting.py` | Read run artifacts and render reports | Changing the run that produced them |
+| `runtime/shutdown.py`, `runtime/phase.py` | Shared graceful shutdown coordination and thread-safe lifecycle phase | Inference or disk I/O |
+| `runtime/live_display.py` | Non-blocking terminal telemetry view | Hardware probing or writing job logs |
+| `inference/` | Preprocessing, precision constants, ONNX sessions, CUDA trace verification and T11 profiling | Job queue ownership |
+| `monitoring/` | System (`psutil`) and GPU (`pynvml` + Tegra sysfs fallback) probes, sampling, worker registry and resource CSV | Completing jobs |
+| `runtime/metrics_collector.py`, `runtime/run_results.py` | Persist lifecycle events, job CSV schema and summary statistics | Hardware probing |
+| `reporting.py` | Read run artifacts and render offline reports | Changing the run that produced them |
 | `main.py` | Construct and coordinate application components | Reimplementing component internals |
 
 ## 4. Dependency rules
 
-- `core/` must remain independent of `runtime/`, `monitoring/` and `inference/`.
-- `inference/` may depend on core contracts and model metadata, not on `main.py` or the controller.
+- `core/` must remain runtime-independent of `runtime/`, `monitoring/` and `inference/` (`contracts.py` keeps only a `TYPE_CHECKING` reference to `ResourceSample`).
+- Core `inference/` backend modules may depend on `core/` contracts and model metadata, not on `main.py` or `controller.py` (standalone CLI `inference/profiling.py` reuses shared `artifacts.py`, `runtime/phase.py`, `runtime/run_results.py` and `monitoring/monitoring_models.py`).
 - `monitoring/` publishes snapshots and telemetry; it must not choose scheduler policy or mutate job lifecycle.
 - `runtime/` coordinates domain types, schedulers, queues and adapters.
 - `main.py` is the composition root. Components must not import it to reuse utilities or shared state.
-- `reporting.py` consumes saved artifacts; it must not import live runtime objects to reconstruct a run.
+- `reporting.py` consumes saved artifacts; it must not import live runtime objects to reconstruct a run (it imports only `PROJECT_ROOT` from `inference/model_registry.py`).
 
 `runtime/phase.py` is the shared thread-safe lifecycle phase. Profiling and pipeline code can both use it without importing each other.
 

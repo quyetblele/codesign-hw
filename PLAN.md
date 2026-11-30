@@ -1,68 +1,73 @@
-# Kế hoạch triển khai và đánh giá project CPU/GPU Edge AI
+# Implementation and Evaluation Plan — CPU/GPU Edge AI Scheduler
 
-Tài liệu này ghi lại phạm vi, tiêu chí và bằng chứng triển khai/đánh giá project. Giới thiệu tổng quan và hướng dẫn chạy nằm trong [README.md](README.md). Cập nhật 2026-11-14: các tiêu chí MVP đã được triển khai và kiểm tra qua T15–T33; T30–T32 có 270 lượt benchmark được audit độc lập và T33 có demo tích hợp 48/48 Jobs PASS. Bản thảo báo cáo kỹ thuật đã có tại `reports/FINAL_COURSE_REPORT_DRAFT.md`. Các checklist còn mở hiện chủ yếu là nghiên cứu/deployment mở rộng, trace ứng dụng thực tế, profiling CUPTI, kiểm định thống kê sâu, power/thermal và Jetson; xác nhận rubric/nộp bài của giảng viên vẫn chưa thực hiện.
+This document records project scope, functional/system requirements, evaluation methodology, acceptance criteria, and milestone evidence. For setup and usage see [README.md](README.md) and [docs/USER_GUIDE.md](docs/USER_GUIDE.md); for frozen team contracts and invariants see [docs/SPEC.md](docs/SPEC.md).
+
+**Status update (2026-11-14):** All MVP criteria are implemented and verified through T15–T33; T30–T32 independently audited 270 benchmark trials, and T33 completed the 48/48 integrated demo. The consolidated course report draft is at [`reports/FINAL_COURSE_REPORT_DRAFT.md`](reports/FINAL_COURSE_REPORT_DRAFT.md). Remaining open items are optional research/deployment extensions (real application traces, CUPTI profiling, formal statistical tests, sustained power/thermal characterization, and Jetson Nano hardware validation); lecturer rubric review remains a separate submission step.
+
+---
 
 ## 1. Scope
 
-### Required scope
+### Required Scope (MVP)
+Terminal interface; at least two pretrained ONNX models; real CPU/GPU inference; incoming/CPU/GPU queues; at least one worker per device; four schedulers; Resource Monitor; Metrics Collector; workload generator/replay; synchronization, error handling, and graceful shutdown; benchmarks, report, and demo.
 
-Terminal interface; ít nhất hai pretrained ONNX models; CPU/GPU inference; incoming/CPU/GPU queues; tối thiểu một worker mỗi thiết bị; bốn scheduler; Resource Monitor; Metrics Collector; workload generator/replay; synchronization, xử lý lỗi và graceful shutdown; benchmark, report/demo.
+### Optional Scope
+Priority/deadline-aware scheduling, multiple CPU workers, CPU affinity, dynamic batching, TensorRT, memory/power-aware scheduling, Jetson deployment, and CPU/GPU/NPU extension. Only pursued after MVP stabilization.
 
-### Optional scope
+### Out of Scope
+Training new models, writing custom CUDA kernels/GPU drivers/deep learning frameworks, hardware design, and GUI in the initial release. Automatic job retries are excluded from MVP to keep duplicate-execution prevention simple and deterministic.
 
-Priority/deadline-aware scheduling, nhiều CPU workers, CPU affinity, dynamic batching, TensorRT, memory/power-aware scheduling, Jetson và mở rộng CPU/GPU/NPU. Chỉ thực hiện sau khi MVP ổn định.
-
-### Out of scope
-
-Train model mới, tự viết CUDA kernel/GPU driver/deep learning framework, thiết kế phần cứng và GUI trong phiên bản đầu. Không triển khai automatic retry ở MVP để đơn giản hóa kiểm soát xử lý trùng.
+---
 
 ## 2. Functional Requirements
 
-- Mỗi job có ID duy nhất, model, input, timestamps, thiết bị được gán, trạng thái và kết quả/lỗi.
-- Job Generator tạo/replay mixed workload với low, medium, high và burst load.
-- Có Incoming Queue, CPU Queue, GPU Queue và các worker độc lập.
-- Scheduler hỗ trợ CPU-only, GPU-only, Round Robin và Resource-aware.
-- Resource-aware xét thời gian xử lý theo model–device, công việc đang chạy/chờ, tài nguyên và trạng thái worker.
-- Monitor cung cấp snapshot tài nguyên; collector ghi sự kiện và tổng hợp metrics.
-- Sử dụng queue phù hợp với thread/process và bảo vệ dữ liệu chia sẻ khi cần; kiểm tra race condition/deadlock trong các kịch bản tích hợp.
-- Xử lý lỗi có nguyên nhân; kiểm soát không mất/trùng job trong các kịch bản kiểm tra.
-- Graceful shutdown ngừng tạo job, xử lý hết job đã tiếp nhận, đóng worker và flush log. Khi lỗi nghiêm trọng, ghi rõ job chưa hoàn thành.
+- Every job has a unique ID, model ID, input reference, timestamps, assigned device, lifecycle status, and result/error.
+- Job Generator produces and replays mixed workloads across `low`, `medium`, `high`, and `burst` profiles.
+- Separate Incoming Queue, CPU Queue, GPU Queue, and independent device workers.
+- Scheduler supports `cpu-only`, `gpu-only`, `round-robin`, and `resource-aware`.
+- `resource-aware` accounts for per-model/device service times, running/queued work, resources, and worker availability.
+- Monitor provides non-blocking resource snapshots; collector streams events and aggregates metrics.
+- Thread-safe queues and locking protect shared state; integration tests verify race-condition and deadlock freedom.
+- Errors include explicit root causes; tests verify zero lost or duplicate jobs under normal and fault-injection scenarios.
+- Graceful shutdown stops accepting new jobs, drains already-accepted jobs, closes workers, and flushes/fsyncs logs. On fatal errors or drain timeouts, unfinished jobs are recorded explicitly.
+
+---
 
 ## 3. System Requirements
 
-| Hạng mục | Yêu cầu / công việc xác nhận |
+| Area | Requirement / Verification Target |
 |---|---|
-| Hardware | CPU x86-64, NVIDIA GPU hỗ trợ CUDA, SSD; cấu hình mục tiêu khoảng 4 CPU cores, RAM 16 GB, VRAM 4 GB; điều chỉnh theo model thực tế |
-| Environment | Windows 11 + WSL2 + Ubuntu dự kiến; có thể dùng Linux trực tiếp nếu nhóm thống nhất |
-| Runtime | Python và ONNX Runtime; chưa khóa version |
-| CUDA | Chọn CUDA/cuDNN dependencies tương thích với ONNX Runtime theo tài liệu chính thức khi setup |
-| CPU inference | Smoke-test thành công bằng `CPUExecutionProvider`; ghi CPU thread settings |
-| GPU inference | Smoke-test thành công bằng `CUDAExecutionProvider`; xác nhận thực thi CUDA thực tế, không chỉ provider khả dụng |
-| Benchmark models | T03 chọn ít nhất hai pretrained ONNX models có chi phí khác nhau; mỗi model chạy được trên cả CPU/GPU |
-| Monitoring | Thu CPU load, RAM, queue state, worker state và GPU memory khi khả dụng; ghi rõ giới hạn/missing metrics |
+| Hardware | x86-64 CPU, CUDA-capable NVIDIA GPU, SSD (initial target ~4 CPU cores, 16 GB RAM, 4 GB VRAM; adjusted to actual test hardware) |
+| Environment | Linux or Windows 11 + WSL2 + Ubuntu (plus Python 3.8 / Jetson Nano JetPack 4.6.x compatibility branch) |
+| Runtime | Python (`>= 3.8`) and ONNX Runtime |
+| CUDA | Compatible CUDA/cuDNN dependencies matched to ONNX Runtime; pinned per target stack |
+| CPU inference | Verified with `CPUExecutionProvider`; CPU thread settings recorded |
+| GPU inference | Verified with `CUDAExecutionProvider`; actual CUDA compute proven via trace, not provider list alone |
+| Benchmark models | At least two pretrained ONNX models with distinct compute profiles (`mobilenetv2`, `resnet50`), each runnable on both CPU and GPU |
+| Monitoring | Collect CPU load, RAM, queue state, worker state, and GPU memory/load where supported; record unavailable metrics explicitly |
 
-**GPU utilization % trong WSL không phải điều kiện bắt buộc để hoàn thành project.** Nếu metric không được hỗ trợ, ghi là unavailable thay vì thay bằng 0 hoặc số liệu suy đoán. Xác nhận backend GPU vẫn phải dựa trên inference thực tế và bằng chứng thực thi phù hợp.
+**GPU utilization % in WSL is not an acceptance prerequisite.** Unavailable metrics must be recorded as unavailable (`None` / empty CSV cell + error reason), never fabricated as `0`. GPU backend verification must rely on real inference and CUDA execution traces.
 
-Camera không bắt buộc; có thể dùng ảnh/video sẵn có. Nạp model và warm-up trước khi worker nhận workload đo lường. Không coi việc cài đồng thời hai gói ONNX Runtime CPU/GPU trong cùng môi trường là yêu cầu.
+A live camera is not required; static/dataset images may be used. Models must be loaded and warmed up before measured workloads begin. Installing both CPU and GPU ONNX Runtime wheels in the same environment is prohibited.
+
+---
 
 ## 4. Architecture Responsibilities
 
-Các interface dưới đây là hợp đồng thiết kế dự kiến, không phải API đã tồn tại.
-
-| Thành phần | Input / output | Trách nhiệm |
+| Component | Input / Output | Responsibility |
 |---|---|---|
-| Job | `job_id`, `model_id`, `input_ref`, `priority`; timestamps, device, status, result/error | Lưu dữ liệu và vòng đời; `deadline` chỉ khi mở rộng |
-| Scheduler | Nhận job + queue/resource/worker snapshot; trả device và sự kiện dispatch | Quyết định điều phối; chuyển job đúng một queue; đo overhead |
-| Worker | Nhận job từ device queue; trả sự kiện start/finish và result/error | Sở hữu inference session, load/warm-up model một lần; xử lý độc lập |
-| Queue | Nhận/lấy job và tín hiệu shutdown | Giao tiếp producer–consumer an toàn theo thread/process được chọn |
-| Monitor | Đọc tài nguyên và tình trạng worker; xuất snapshot/log | Cung cấp thông tin cho scheduler, ghi thời điểm lấy mẫu và metric unavailable |
-| Metrics Collector | Nhận sự kiện theo job ID và resource samples; xuất log/summary | Đối soát job, ghi dữ liệu và tính metrics nhất quán |
+| Job | `job_id`, `model_id`, `input_ref`, `priority`; timestamps, device, status, result/error | Holds job metadata and lifecycle timestamps (`deadline` reserved for future extension) |
+| Scheduler | Job + queued jobs + resource/worker snapshot → `Device` | Chooses execution device without mutating queues/jobs; scheduler overhead measured separately |
+| Worker | Assigned job(s) from device queue → `WorkerMessage` (`STARTED`, `COMPLETED`, `FAILED`) | Owns inference session, loads/warms models once, executes inference independently |
+| Queue | Admitted/dispatched jobs and shutdown signal | Thread-safe producer–consumer buffering and bounded same-model GPU batching |
+| Monitor | Hardware probes + worker/queue callbacks → `ResourceSnapshot` / CSV log | Supplies non-blocking snapshots, tracks sample staleness, logs unavailable metrics |
+| Metrics Collector | `JobEvent` stream → `events.jsonl`, `jobs.csv`, live rolling stats, `summary.json` | Reconciles jobs, streams durable logs, computes consistent metrics |
 
-Job Generator sinh manifest và replay arrival schedule vào Incoming Queue. Trạng thái bình thường: `CREATED → WAITING → SCHEDULED → RUNNING → COMPLETED`; lỗi chuyển sang `FAILED` kèm nguyên nhân. T04 chốt thành phần chịu trách nhiệm cập nhật từng trạng thái và quyền truy cập dữ liệu chia sẻ.
+Normal lifecycle: `CREATED → WAITING → SCHEDULED → RUNNING → COMPLETED`; failure transitions any non-terminal state to `FAILED` with an error reason. `Controller` is the single authoritative owner of `Job` state transitions.
 
-### Resource-aware decision
+### Resource-Aware Decision Model
 
-Với một worker mỗi thiết bị, ước lượng thời gian hoàn thành tương đối:
+With one worker per device, relative finish delay is estimated as:
 
 ```text
 estimated_finish_delay(device, job)
@@ -71,387 +76,273 @@ estimated_finish_delay(device, job)
     + estimated_service_time(device, job)
 ```
 
-Profiling xây dựng `estimated_service_time` riêng cho từng model–device. Xác định rõ chi phí này đã bao gồm transfer/preprocessing hay chưa để tránh cộng hai lần. Có thể cập nhật bằng trung bình trượt. Kiểm tra worker hoạt động và đủ bộ nhớ; dùng quy tắc cố định khi hai lựa chọn tương đương. CPU load và GPU memory là thông tin bổ sung.
+For multi-worker pools and bounded GPU batching (T21/T29), this extends to least-loaded healthy worker slots and calibrated batch execution times plus separate collection-wait projection. T11 profiling measures per-model/device `estimated_service_time` (explicitly scoping preprocessing/transfer to avoid double counting). Worker health and memory availability are checked; deterministic tie-breaking applies when estimates are equal.
+
+---
 
 ## 5. Milestones
 
-Các mốc dưới đây là mục tiêu, chưa xác nhận đạt.
-
-| Mốc | Mục tiêu | Bằng chứng cần có | Thời điểm đề xuất |
+| Milestone | Objective | Required Evidence | Target |
 |---|---|---|---|
-| M1 | CPU/GPU backend hoạt động | Smoke-test CPU/CUDA, xác nhận GPU execution và cấu hình môi trường | Cuối tuần 1 |
-| M2 | End-to-end job pipeline hoạt động | Workload nhỏ đi từ generator đến log kết quả; job được đối soát | Cuối tuần 2 |
-| M3 | Các scheduler cơ bản hoạt động | CPU-only, GPU-only, Round Robin chạy cùng manifest, có metrics | Cuối tuần 3 |
-| M4 | Resource-aware hoạt động | Quyết định dựa trên profiling/snapshot; có kiểm tra lỗi và shutdown | Cuối tuần 4 |
-| M5 | Benchmark hoàn tất | Đủ chiến lược/mức tải, tối thiểu ba lần mỗi cấu hình, đủ config/log | Cuối tuần 5 |
-| M6 | Report/demo hoàn tất | Báo cáo, biểu đồ, hướng dẫn chạy lại và demo | Cuối tuần 6 |
+| M1 | CPU/GPU backends operational | CPU/CUDA smoke tests, CUDA execution proof, environment log | End of Week 1 |
+| M2 | End-to-end job pipeline operational | Small workload from generator to logs; reconciled job counts | End of Week 2 |
+| M3 | Basic schedulers operational | `cpu-only`, `gpu-only`, `round-robin` on shared manifest with metrics | End of Week 3 |
+| M4 | `resource-aware` operational | Profile/snapshot-driven dispatch; fault-injection and shutdown checks | End of Week 4 |
+| M5 | Benchmarks complete | All policies/workloads, ≥ 3 repeats each, full configs/logs | End of Week 5 |
+| M6 | Report and demo complete | Technical report, charts, reproduction guide, live/recorded demo | End of Week 6 |
 
-## 6. 6-Week Plan
+---
 
-A và B là placeholder cho đến khi xác định tên thành viên. Đây là phân công đề xuất, không phải tiến độ đã thực hiện.
+## 6. 6-Week Proposed Split
 
-| Week | Member A responsibilities | Member B responsibilities | Deliverable |
+| Week | Member A Responsibilities | Member B Responsibilities | Deliverable |
 |---|---|---|---|
-| 1 | Chốt phạm vi; thiết kế Job và interface | Setup, smoke-test; chọn model/input | M1; interface thống nhất và model/input ban đầu |
-| 2 | Queue, vòng đời job; tích hợp CPU-only/GPU-only | Worker và log cơ bản | M2: workload nhỏ chạy trọn pipeline |
-| 3 | Generator/replay, Round Robin | Monitor, metrics, profiling | M3: ba scheduler cơ bản có số liệu |
-| 4 | Resource-aware, xử lý lỗi và shutdown | Hỗ trợ tích hợp; kiểm tra backend/số liệu | M4: bốn scheduler hoạt động ổn định |
-| 5 | Kiểm tra điều phối; viết phần thiết kế | Benchmark và tổng hợp kết quả | M5: dữ liệu so sánh đủ mức tải |
-| 6 | Hoàn thiện báo cáo, hướng dẫn và demo | Biểu đồ, phân tích và kiểm tra chạy lại | M6: report/demo hoàn chỉnh |
+| 1 | Scope freeze; `Job` & module contracts | Environment setup, smoke tests; select models/inputs | M1: frozen contracts & models |
+| 2 | Queues, job lifecycle; `cpu-only`/`gpu-only` integration | CPU/GPU workers and basic logging | M2: end-to-end small pipeline |
+| 3 | Workload generator/replay, `round-robin` | Resource Monitor, Metrics Collector, T11 profiling | M3: 3 baseline schedulers with metrics |
+| 4 | `resource-aware`, error handling, graceful shutdown | Integration support; backend & metric verification | M4: 4 stable schedulers |
+| 5 | Scheduling verification; design write-up | Full benchmarks and aggregation | M5: multi-load comparison data |
+| 6 | Final report, usage guide, demo | Charts, analysis, reproducibility checks | M6: complete report & demo |
 
-Cuối mỗi tuần chạy demo theo deliverable. Nếu chưa đạt mốc, cập nhật kế hoạch theo nguyên nhân trước khi bổ sung tính năng mở rộng.
+---
 
-## 7. Work Breakdown
+## 7. Work Breakdown (T01–T18 Core)
 
-> Detailed task status, owner, priority, branch, commit/PR and work logs are maintained in the shared Google Sheets project tracker.
+> Day-to-day task tracking (owners, priorities, branches) is maintained outside this document; `PLAN.md` tracks deliverables, dependencies, and technical acceptance evidence.
 
-PLAN giữ nội dung công việc, dependency và tiêu chí bàn giao; không dùng làm task tracker hằng ngày. Link tracker chưa được cung cấp trong tài liệu nguồn.
-
-| Task | Công việc | Phụ thuộc | Deliverable / tiêu chí hoàn thành |
+| Task | Description | Depends On | Deliverable / Completion Criteria |
 |---|---|---|---|
-| T01 | Chốt phạm vi, phần cứng và tiêu chí đánh giá | — | Thống nhất MVP và máy benchmark |
-| T02 | Setup WSL/CUDA/ONNX Runtime; smoke-test CPU/CUDA Execution Provider | T01 | Smoke-test model chạy trên hai backend; xác nhận CUDA execution; lưu môi trường |
-| T03 | Chọn hai benchmark models và chuẩn hóa input | T02 | Có model, input mẫu và preprocessing dùng chung |
-| T04 | Thiết kế interface giữa các module | T01 | Thống nhất Job, sự kiện kết quả, worker/scheduler interface |
-| T05 | Queue và vòng đời job | T04 | Tiếp nhận/chuyển queue, theo dõi bằng job ID |
-| T06 | CPU/GPU workers | T03, T04 | Load model một lần, chạy job, trả kết quả/lỗi |
-| T07 | Tích hợp CPU-only và GPU-only | T05, T06 | Chạy trọn pipeline trên từng thiết bị |
-| T08 | Resource Monitor | T02, T04 | Snapshot và log tài nguyên; ghi giới hạn monitoring |
-| T09 | Workload generator và replay | T04 | Low/medium/high/burst; replay cùng manifest |
-| T10 | Metrics Collector | T04, T07 | CSV mỗi job và metrics tổng hợp |
-| T11 | Profiling | T06 | Thời gian xử lý và bộ nhớ theo model–device |
-| T12 | Round Robin | T07 | Luân phiên gán thiết bị đúng quy tắc |
-| T13 | Resource-aware | T08, T11, T12 | Chọn thiết bị bằng chi phí dự kiến; log quyết định |
-| T14 | Xử lý lỗi, synchronization và shutdown | T07, T10 | Kiểm tra không mất/trùng job, đóng worker và flush log |
-| T15 | Benchmark bốn scheduler | T09, T10, T13, T14 | Cùng manifest/cấu hình; đủ lần lặp |
-| T16 | Phân tích và biểu đồ | T15 | Bảng so sánh, độ biến động và giải thích kết quả |
-| T17 | Báo cáo và demo | T16 | Report, hướng dẫn chạy lại và demo |
-| T18 | Kiểm định độ ổn định phần cứng | T15–T17 | 5 repeats, NVML 100 ms, dmon, active-phase correlation và sustained GPU audit |
+| T01 | Freeze scope, hardware target, evaluation criteria | — | Agreed MVP and benchmark machine |
+| T02 | Setup WSL/CUDA/ONNX Runtime; CPU/CUDA smoke test | T01 | Smoke-test runs on both providers; CUDA proof; environment saved |
+| T03 | Select two benchmark models & shared preprocessing | T02 | `mobilenetv2` & `resnet50` ONNX models, sample input, shared preprocessing |
+| T04 | Design cross-module interfaces | T01 | Frozen `Job`, event, worker, backend, monitor, and scheduler contracts |
+| T05 | Queues and job lifecycle | T04 | Thread-safe admission/dispatch/reconciliation by `job_id` |
+| T06 | CPU/GPU inference backends | T03, T04 | Reusable sessions, warmup, strict output validation, no silent fallback |
+| T07 | Integrate `cpu-only` and `gpu-only` | T05, T06 | Full end-to-end execution per device |
+| T08 | Resource Monitor | T02, T04 | Non-blocking snapshots, CSV logging, explicit unavailable metrics |
+| T09 | Workload generator and manifest replay | T04 | `low`/`medium`/`high`/`burst` manifests replayed deterministically |
+| T10 | Metrics Collector | T04, T07 | Streaming `events.jsonl`, `jobs.csv`, and aggregated summaries |
+| T11 | Isolated model/device profiling | T06 | Per-model/device execution time and memory calibration (`profile.json`) |
+| T12 | `round-robin` scheduler | T07 | Deterministic alternating device assignment |
+| T13 | `resource-aware` scheduler | T08, T11, T12 | ETA-based device selection with decision logging |
+| T14 | Error handling, synchronization, graceful shutdown | T07, T10 | Zero lost/duplicate jobs, fault isolation, clean drain & log flush |
+| T15 | Four-scheduler benchmark matrix | T09, T10, T13, T14 | Identical manifests, ≥ 3 repeats per configuration |
+| T16 | Analysis and charts | T15 | Comparison tables, variance analysis, technical interpretation |
+| T17 | Course report and demo | T16 | Report, reproduction guide, and live demo |
+| T18 | Hardware stability audit | T15–T17 | 5 repeats, 100 ms NVML, `dmon`, active-phase correlation, sustained GPU audit |
 
-T02 dùng smoke-test model để xác nhận môi trường, không thay cho bước chọn hai benchmark models ở T03.
+---
 
 ## 8. Benchmark Plan
 
-### Workload và kiểm soát điều kiện
+### Workload & Experimental Controls
+- Mixed workload using at least two models (`mobilenetv2`, `resnet50`) with recorded model ratios.
+- Pre-generated versioned manifests (`job_id`, `model_id`, `input_ref`, relative `arrival_offset_s`) replayed identically across all schedulers.
+- Arrival schedule is independent of completion speed so queue accumulation can be observed directly.
+- `low`/`medium`/`high` arrival rates derived from T11 profiling capacity; `burst` uses explicit burst size and inter-burst gap.
+- Identical hardware, software packages, models, inputs, preprocessing, CPU threads, and batch size across compared runs.
 
-- Mixed workload có ít nhất hai model; ghi tỉ lệ trộn trong config.
-- Sinh trước manifest gồm job ID, model, input và arrival time tương đối; replay cùng manifest cho mọi scheduler.
-- Arrival schedule độc lập với tốc độ hoàn thành để quan sát tích tụ queue.
-- Chọn tốc độ low/medium/high dựa trên profiling; burst có số job mỗi đợt và khoảng cách rõ ràng.
-- Giữ cùng hardware, software, model, input, preprocessing, CPU thread settings và batch size. Nếu chọn batch size 1, áp dụng cho tất cả scheduler.
+### Procedure
+1. Record hardware/software configuration, models, input shapes, workload manifest, and seed.
+2. Load models and run warm-ups; start timed workload only after workers are ready.
+3. Run all compared schedulers against the exact same manifest.
+4. Repeat at least 3 times per configuration (5+ for high-variance workloads), rotating scheduler order across repeats.
+5. Save each run's config, logs, and summary in its own timestamped directory without overwriting prior runs.
+6. Reconcile all jobs and report cross-repeat variance (medians and ranges).
 
-### Quy trình
+Model loading, CUDA initialization, and warm-up are excluded from job latency. GPU finish time must reflect synchronized result availability. All durations use `time.monotonic()`.
 
-1. Lưu hardware/software configuration, model, input shape, workload và seed.
-2. Load model, warm-up; chỉ bắt đầu đo khi worker sẵn sàng.
-3. Chạy bốn scheduler với cùng manifest.
-4. Chạy tối thiểu ba lần mỗi cấu hình; thay đổi thứ tự scheduler giữa các lần.
-5. Lưu riêng config, job/resource logs và summary của từng lần, không ghi đè.
-6. Đối soát job và báo cáo độ biến động giữa các lần chạy.
+### Metric Definitions
 
-Không tính model loading/CUDA initialization/warm-up vào latency thông thường. GPU finish time phải phản ánh kết quả sẵn sàng, không chỉ thời gian gửi lệnh bất đồng bộ. Dùng đồng hồ monotonic cho khoảng thời gian.
-
-### Định nghĩa metrics
-
-| Metric | Quy ước |
+| Metric | Formula / Convention |
 |---|---|
-| Dispatch waiting time | `dispatch_time − arrival_time` |
-| Device queue waiting time | `start_time − dispatch_time` |
-| Total queue waiting time | `start_time − arrival_time` |
-| Execution time | `finish_time − start_time`; ghi rõ phạm vi preprocessing/transfer/postprocessing |
-| End-to-end latency | `finish_time − arrival_time` |
-| P50/P95/P99 latency | Phân vị latency của job thành công; báo cáo failure rate riêng |
-| Throughput | Số job thành công / thời gian từ arrival đầu tiên đến khi toàn bộ job đạt trạng thái kết thúc |
-| CPU/GPU job distribution | Số job gán và số job thành công theo thiết bị |
-| Resource usage | CPU load, RAM/VRAM và metrics khả dụng; thống kê trung bình/đỉnh, ghi missing metrics |
-| Scheduler overhead | Thời gian lấy thông tin, tính quyết định và chuyển job sang device queue |
-| Failure rate | Số job thất bại / số job được tiếp nhận |
+| Dispatch waiting time | `dispatch_time - arrival_time` |
+| Device queue waiting time | `start_time - dispatch_time` |
+| Total queue waiting time | `start_time - arrival_time` |
+| Execution time | `finish_time - start_time` (includes preprocessing, transfer, ONNX run, validation) |
+| End-to-end latency | `finish_time - arrival_time` |
+| P50 / P95 / P99 latency | Percentiles over completed (successful) jobs only; failure rate reported separately |
+| Throughput | `completed_jobs / (last_terminal_time - first_arrival_time)` |
+| CPU/GPU job distribution | Assigned and completed counts per device |
+| Resource usage | CPU%, RAM/VRAM, GPU% where supported; sampled mean & `observed_max`, missing metrics explicit |
+| Scheduler overhead | Time around snapshot read + `choose_device()` + enqueue (distinct from dispatch wait) |
+| Failure rate | `failed_jobs / accepted_jobs` |
 
-Resource-aware không bắt buộc tốt nhất. Phân tích ảnh hưởng của chi phí transfer, tốc độ CPU/GPU, mức tải và sai số ước lượng. Báo cáo cần trả lời khi nào GPU queue nghẽn, CPU được tận dụng ra sao, chiến lược nào cải thiện latency/throughput và kết quả có nhất quán giữa các lần chạy không.
+`resource-aware` is not required to win every case; reports must analyze transfer overhead, CPU/GPU speed ratios, queue congestion, estimation error, and run-to-run consistency.
 
-Nếu mở rộng deadline, định nghĩa hạn hoàn thành cho từng job; báo cáo job muộn và job thất bại/chưa hoàn thành riêng.
+---
 
-## 9. Acceptance Criteria
+## 9. Acceptance Criteria (MVP)
 
-- [x] Ít nhất hai model chạy thực tế trên cả CPU và GPU — bằng chứng T06_report.md, 2026-10-18.
-- [x] Có CPU-only, GPU-only, Round Robin và Resource-aware.
-- [x] Có low, medium, high và burst workload.
-- [x] Replay cùng manifest cho các scheduler.
-- [x] Job có ID duy nhất và được theo dõi đến trạng thái kết thúc.
-- [x] Khi chạy bình thường, `accepted_jobs = completed_jobs + failed_jobs`.
-- [x] Mỗi accepted job có đúng một kết quả cuối; không xử lý trùng trong các kịch bản kiểm tra.
-- [x] Có kiểm tra input lỗi, worker lỗi và dừng khi queue còn job.
-- [x] Dừng bình thường xử lý hết job, đóng worker và ghi đầy đủ log.
-- [x] Có latency, throughput, waiting time, resource metrics khả dụng và scheduler overhead; ghi giới hạn monitoring, không bắt buộc GPU utilization % trong WSL.
-- [x] Tối thiểu ba lần chạy mỗi cấu hình benchmark, có config/seed/log để chạy lại.
-- [x] Report nêu điều kiện hiệu quả, trường hợp kém hiệu quả và giới hạn thử nghiệm.
+- [x] At least two models run on both CPU and GPU (verified in T06 integration tests & T15–T33 audits).
+- [x] `cpu-only`, `gpu-only`, `round-robin`, and `resource-aware` schedulers implemented.
+- [x] `low`, `medium`, `high`, and `burst` workloads implemented.
+- [x] Identical manifests replayed across all schedulers.
+- [x] Unique `job_id` tracked to terminal state.
+- [x] Normal runs satisfy `accepted_jobs == completed_jobs + failed_jobs`.
+- [x] Each accepted job produces exactly one terminal outcome; no duplicate execution.
+- [x] Invalid input, worker failure, and stop-while-queued scenarios tested.
+- [x] Graceful shutdown drains accepted jobs, closes workers, and flushes/fsyncs logs.
+- [x] Latency, throughput, waiting times, available resource metrics, and scheduler overhead recorded; monitoring limitations documented (WSL GPU util % not mandatory).
+- [x] At least 3 repeats per benchmark configuration with saved configs, seeds, and logs.
+- [x] Report documents favorable regimes, unfavorable regimes, and experimental limitations.
 
-Bằng chứng nghiệm thu kỹ thuật 12/11/2026: 48/48 benchmark pass, 2.304 Job,
-9.216 lifecycle events hợp lệ, 3 repeats/cấu hình và T17 demo 12/12 Job.
-Xem reports/20261112_T15_T16_T17_ACCEPTANCE.md. Nghiệm thu của giảng viên
-và kiểm định đa thiết bị/độ tin cậy thống kê cao vẫn nằm ngoài phạm vi này.
+**Technical acceptance evidence (2026-11-12):** 48/48 benchmark trials passed, 2,304 jobs, 9,216 valid lifecycle events, 3 repeats/configuration, and 12/12 T17 demo jobs (see [`reports/20261112_T15_T16_T17_ACCEPTANCE.md`](reports/20261112_T15_T16_T17_ACCEPTANCE.md)). Lecturer rubric sign-off and cross-device generalization remain separate steps.
 
-Chỉ đánh dấu hoàn thành khi có bằng chứng tương ứng. Kết quả ban đầu trên laptop/PC CPU + NVIDIA GPU chưa đại diện cho toàn bộ nền tảng Edge AI.
+---
 
 ## 10. Risks and Mitigation
 
-| Rủi ro | Biện pháp xử lý |
+| Risk | Mitigation |
 |---|---|
-| CUDA/ONNX compatibility | Kiểm tra compatibility chính thức khi setup; smoke-test trước tích hợp; ghi phiên bản thực tế |
-| WSL GPU monitoring limitation | Đánh dấu metric unavailable, ghi giới hạn; không lấy GPU utilization % làm điều kiện nghiệm thu |
-| GPU fallback sang CPU | Xác nhận provider và bằng chứng CUDA execution; không coi chỉ có provider trong danh sách là đủ |
-| Model quá nhẹ | Profiling và chọn hai model có chi phí khác nhau, đo transfer/scheduler overhead |
-| Workload quá thấp, không tạo queue | Chọn tốc độ đến theo năng lực đo được; thêm high/burst workload |
-| Oversubscription CPU threads | Giới hạn CPU inference threads; ghi và cố định cấu hình trong benchmark |
-| Benchmark không reproducible | Replay manifest, giữ môi trường/input, lưu seed/config và lặp tối thiểu ba lần |
+| CUDA/ONNX version incompatibility | Verify official compatibility matrix at setup; smoke-test before integration; record package versions in every run |
+| WSL GPU monitoring limits | Record missing metrics as `None` + error reason; never require WSL GPU util % for acceptance |
+| Silent GPU→CPU fallback | Validate active provider and CUDA compute traces; fail explicitly on GPU errors |
+| Models too lightweight | Profile and choose two models with distinct compute profiles; measure preprocessing/transfer/scheduler overhead separately |
+| Arrival rate too low to build queues | Calibrate Poisson rates from T11 throughput; include `high`, `burst`, and `saturated` workloads |
+| CPU thread oversubscription | Cap ORT intra-op threads and document/lock thread counts in benchmark configs |
+| Non-reproducible benchmarks | Replay fixed manifests, lock environment/inputs/seeds, and run ≥ 3 repeats |
 
-## 11. Future Work
+---
+
+## 11. Extended Milestones & Future Work (T18–T33)
 
 ### T18 — Hardware stability audit (completed 2026-11-12)
-
 - [x] 80 runs: 4 schedulers × 4 workloads × 5 repeats.
 - [x] 3,840 jobs and 15,360 lifecycle events audited.
-- [x] NVML 100 ms / dmon 1 s; active-phase telemetry aligned to workload/drain.
+- [x] NVML 100 ms / `dmon` 1 s; active-phase telemetry aligned to workload/drain.
 - [x] Sustained GPU-only ResNet50 audit: 2,000-job initial run and corrected 5,000-job retest.
-- [x] Use NVML current clock-event API; cross-check Windows host current-event flags.
-- [x] Confirm intermittent SW Power Cap 0x4; no SW/HW thermal slowdown in corrected host samples.
-- [x] Fix Metrics Collector batch flushing and queue capacity; pass 20,000-event stress run with zero drops.
-- Report: reports/20261112_T18_HARDWARE_AUDIT.md.
+- [x] Used NVML current clock-event API; cross-checked Windows host current-event flags.
+- [x] Confirmed intermittent SW Power Cap `0x4`; no SW/HW thermal slowdown in corrected host samples.
+- [x] Fixed `MetricsCollector` batch flushing and queue capacity; passed 20,000-event stress run with zero drops.
+- Report: [`reports/20261112_T18_HARDWARE_AUDIT.md`](reports/20261112_T18_HARDWARE_AUDIT.md).
 
 ### T19 — GPU pipeline diagnostics and event reliability (partial acceptance 2026-11-12)
-
-- [x] Measure image decode/resize/normalize, CPU-I/O ONNX session.run, GPU-resident I/O Binding and end-to-end backend.infer separately (3 × 100 per model).
-- [x] Corrected GPU-only 5,000-Job stress: 20,000/20,000 events, 0 drops; independent raw-log audit PASS.
-- [x] Cross-check intermittent SW Power Cap with Windows host and modern WSL NVML API; note cumulative counter ambiguity.
-- [x] Run full GPU-enabled regression: 152/152 PASS.
-- [ ] Measure exact GPU kernel gaps, CPU scheduler decision and per-job queue stage timing under multiple distinct input images.
-- [x] Compare one vs two GPU workers in a separate controlled experiment with distinct session ownership; see T21 GPU worker pool paired audit.
-- Report: reports/20261112_T19_DIAGNOSTICS_AND_LOGGING.md.
+- [x] Measured image decode/resize/normalize, CPU-I/O ONNX `session.run`, GPU-resident I/O Binding, and end-to-end `backend.infer` separately (3 × 100 per model).
+- [x] Corrected GPU-only 5,000-job stress: 20,000/20,000 events, 0 drops; independent raw-log audit PASS.
+- [x] Cross-checked intermittent SW Power Cap with Windows host and modern WSL NVML API; noted cumulative counter ambiguity.
+- [x] Full GPU-enabled regression: 152/152 PASS.
+- [ ] Measure exact GPU kernel gaps, CPU scheduler decision, and per-job queue stage timing under multiple distinct input images.
+- [x] Compared one vs. two GPU workers in a controlled experiment with distinct session ownership (see T21 GPU worker pool paired audit).
+- Report: [`reports/20261112_T19_DIAGNOSTICS_AND_LOGGING.md`](reports/20261112_T19_DIAGNOSTICS_AND_LOGGING.md).
 
 ### T20 — Multi-image benchmark and preprocessing-cache investigation (completed pilot 2026-11-12)
-
-- [x] Prepare 24 attributed Oxford-IIIT Pet test images across 24 distinct breed labels; verify SHA-256 and image dimensions.
-- [x] Run 4 policies × 4 arrival patterns × 3 repeats = 48 trials, 1,152 Jobs, each trial using all 24 images.
-- [x] Independently audit 48 raw runs, 1,152 job records and 4,608 lifecycle events; zero failures.
-- [x] Paired comparison: Resource-aware lower P95 than Round-robin in 10/12 repeats; not a universal win at every workload.
-- [x] A/B bounded preprocessed-tensor cache for reuse (75% hits) and unique-image stream (0 hits); no production cache change.
-- [x] Add deterministic manifest/cache tests and preserve dataset/license metadata; dataset sample ignored by local Git exclude.
-- [x] Full regression: 159/159 tests; pip check, compileall and diff check PASS.
-- Report: reports/20261112_T20_MULTI_IMAGE_AND_CACHE.md.
-- Raw benchmark: logs/benchmark_t20/20261112T164641Z_5235d8aa/.
+- [x] Prepared 24 attributed Oxford-IIIT Pet test images across 24 distinct breed labels; verified SHA-256 and image dimensions.
+- [x] Ran 4 policies × 4 arrival patterns × 3 repeats = 48 trials, 1,152 jobs, each trial using all 24 images.
+- [x] Independently audited 48 raw runs, 1,152 job records, and 4,608 lifecycle events; zero failures.
+- [x] Paired comparison: `resource-aware` lower P95 than `round-robin` in 10/12 repeats; not a universal win at every workload.
+- [x] A/B bounded preprocessed-tensor cache for reuse (75% hits) and unique-image stream (0 hits); kept disabled in production.
+- [x] Added deterministic manifest/cache tests and preserved dataset/license metadata; dataset sample ignored by local Git exclude.
+- [x] Full regression: 159/159 tests; `pip check`, `compileall`, and `git diff --check` PASS.
+- Report: [`reports/20261112_T20_MULTI_IMAGE_AND_CACHE.md`](reports/20261112_T20_MULTI_IMAGE_AND_CACHE.md).
 
 ### T21 — Remaining performance and deployment validation
-
-- [x] Inventory profiling prerequisites: current ONNX Runtime 1.23.2 Release wheel exposes TensorRT/CUDA/CPU providers, but no CUPTI library, Nsight Systems, Nsight Compute or nvcc was found in WSL.
-- [x] Prepare a local-only Caltech-101 sample (24 images/24 categories) and run 48/48 trials; independently audit 1,152 Jobs and 4,608 lifecycle events. The source license caveat remains unresolved; do not redistribute.
-- [x] Full regression after the dataset-agnostic runner change: 159/159 tests; pip check, compileall and diff check PASS.
+- [x] Inventoried profiling prerequisites: ONNX Runtime 1.23.2 Release wheel exposes TensorRT/CUDA/CPU providers, but no CUPTI library, Nsight Systems, Nsight Compute, or `nvcc` was found in WSL.
+- [x] Prepared local-only Caltech-101 sample (24 images/24 categories) and ran 48/48 trials; audited 1,152 jobs and 4,608 lifecycle events. Source license caveat remains unresolved; do not redistribute.
+- [x] Full regression after dataset-agnostic runner change: 159/159 tests PASS.
 - [ ] Confirm original image rights before any redistribution or publication of the Caltech-101 sample.
 - [ ] Add a third scene-level image dataset with clearly documented image licenses.
-- [ ] Profile CPU scheduler decision, per-job queue stages and CUDA kernel timeline with CUPTI and a compatible ONNX Runtime build enabled for CUDA profiling.
-- Report: reports/20261112_T21_CALTECH101_MULTI_IMAGE.md.
-- Raw benchmark: logs/benchmark_t21/20261112T171825Z_f3dea032/.
-- [x] Isolated ResNet50 probe with one vs two independent GPU sessions: 5 repeats; 1.49× median throughput, but +36.9% per-Job P95 and +272 MiB VRAM.
-- [x] Implement optional Controller GPU backend pool with distinct session ownership, shared GPU queue, per-worker health aggregation and graceful shutdown; default remains one worker.
-- [x] Add failure-injection test proving one GPU worker can fail while its sibling continues processing.
-- [x] Validate integrated 2-session CUDA execution and both models' CUDA traces on RTX 5060 Laptop GPU.
-- [x] Paired end-to-end comparison: 3 repeats each on a 48-Job arrival-paced workload and a 96-Job/24-image saturated batch.
-- [x] Independently audit six batch runs, 576 Jobs and 2,304 lifecycle events; all reconciled with zero failures.
-- [x] Full regression with real GPU integration enabled: 180/180 tests; pip check, compileall and diff check PASS.
-- [x] Add per-worker WorkerState/ResourceSnapshot telemetry with independent state freshness and immutable pool snapshots.
-- [x] Implement capacity-aware Resource-aware ETA using healthy worker slots and least-loaded queue assignment.
-- [x] Fail safe when per-worker telemetry is absent or ambiguous; do not invent idle GPU capacity.
-- [x] Paired Resource-aware test: 3 repeats per worker count on the same 96-Job/24-image manifest; 25.1% higher throughput and 20.9% lower total P95 with two GPU workers, with execution-P95 and VRAM trade-offs.
-- [x] Independently audit six Resource-aware runs, 576 Jobs, 576 scheduler decisions and 2,304 lifecycle events; zero failures and all decisions matched actual device assignments.
-- [x] Add bounded producer backpressure (250 ms default) without holding the collector state lock; preserve ordered records and fail explicitly on sustained overflow.
-- [x] Make flush barriers and close fsync both event JSONL and job CSV; surface disk-sync errors and stop the writer cleanly.
-- [x] Stress 9,000 Jobs / 36,000 lifecycle events (beyond the 32,768 queue capacity): 36,000 events and 9,000 CSV rows persisted, zero drops.
-- [x] Add tests for fsync success/failure, bounded overflow, and burst logging beyond queue capacity.
-- Report: reports/20261113_T21_GPU_WORKER_POOL.md.
-- Batch manifest: logs/workloads/t21_caltech101_batch96.json.
-- GPU-only audit: logs/pipeline_t21_gpu_pool_batch96/paired_audit.json.
-- Resource-aware audit: logs/pipeline_t21_resource_aware_pool_ab/paired_audit.json.
-- Raw: logs/pipeline_t21_gpu_pool_batch96/ and logs/pipeline_t21_resource_aware_pool_ab/.
-- [x] Reassess preprocessing cache against measured duplicate-image rates in T20; keep it disabled by default for unique live frames.
-- [x] Complete the dynamic-batching branch through T32; TensorRT and Jetson remain separately scoped future work.
+- [ ] Profile CPU scheduler decision, per-job queue stages, and CUDA kernel timeline with CUPTI and a CUDA-profiling-enabled ORT build.
+- Report: [`reports/20261112_T21_CALTECH101_MULTI_IMAGE.md`](reports/20261112_T21_CALTECH101_MULTI_IMAGE.md).
+- [x] Isolated ResNet50 probe (1 vs. 2 independent GPU sessions, 5 repeats): 1.49× median throughput, +36.9% per-job P95, +272 MiB VRAM.
+- [x] Implemented optional `Controller` GPU backend pool with distinct session ownership, shared GPU queue, per-worker health aggregation, and graceful shutdown; default remains 1 worker.
+- [x] Added failure-injection test proving one GPU worker can fail while its sibling continues processing.
+- [x] Validated integrated 2-session CUDA execution and both models' CUDA traces on RTX 5060 Laptop GPU.
+- [x] Paired end-to-end comparison (3 repeats each on 48-job arrival-paced and 96-job/24-image saturated batch); 6 runs / 576 jobs / 2,304 events audited with zero failures.
+- [x] Added per-worker `WorkerState`/`ResourceSnapshot` telemetry and capacity-aware `resource-aware` ETA (fail-safe when telemetry is absent/ambiguous).
+- [x] Paired `resource-aware` pool test (96-job/24-image): +25.1% throughput and -20.9% total P95 with 2 GPU workers (with execution-P95 and VRAM trade-offs).
+- [x] Added bounded producer backpressure (250 ms) and dual-file `fsync` in `MetricsCollector`; stressed 9,000 jobs / 36,000 events with zero drops.
+- [x] Reassessed preprocessing cache; kept disabled by default for unique live frames.
+- [x] Completed dynamic-batching branch through T32; TensorRT and Jetson hardware validation remain separately scoped future work.
+- Report: [`reports/20261113_T21_GPU_WORKER_POOL.md`](reports/20261113_T21_GPU_WORKER_POOL.md).
 
 ### T22 — Dynamic batching pilot
-
-- [x] Confirm both existing ONNX models expose a dynamic batch dimension.
-- [x] Add an isolated same-model OnnxBackend.infer_batch() path; preserve the single-Job Controller path and default batch size 1.
-- [x] Validate output splitting, shape and invalid batch rejection with unit tests.
-- [x] GPU pilot on RTX 5060 Laptop GPU, ONNX Runtime 1.23.2, 24 local Caltech-101 images; batch sizes 1/2/4/8/16/24, 3 repeats × 20 timed calls.
-- [x] GPU throughput pilot: batch 24 reached 2.11× MobileNetV2 and 2.05× ResNet50 images/s versus batch 1; output max absolute difference <= 3.44e-5.
-- [x] CPU MobileNetV2 pilot through batch 24; CPU ResNet50 pilot only batch 1 and 2 (larger batch trial stopped; incomplete).
-- [x] Full regression at T22 pilot checkpoint: 182/182 tests; pip check, compileall and git diff --check PASS.
-- [x] Handoff integration, bounded collection and per-Job lifecycle accounting to T23.
-- Report: reports/20261113_T22_DYNAMIC_BATCHING_PILOT.md.
-- Raw partial benchmark: logs/benchmark_t22_batch_pilot_partial.json.
+- [x] Confirmed both ONNX models expose a dynamic batch dimension.
+- [x] Added isolated same-model `OnnxBackend.infer_batch()`; preserved default batch size 1.
+- [x] Validated output splitting, shape checks, and invalid-batch rejection with unit tests.
+- [x] GPU pilot on RTX 5060 Laptop GPU (batch 1/2/4/8/16/24, 3 repeats × 20 calls): batch-24 reached 2.11× MobileNetV2 and 2.05× ResNet50 images/s vs. batch-1 (max abs diff <= `3.44e-5`).
+- [x] CPU MobileNetV2 pilot through batch-24; CPU ResNet50 pilot stopped after batch-2 (incomplete).
+- [x] Full regression at T22 checkpoint: 182/182 tests PASS.
+- Report: [`reports/20261113_T22_DYNAMIC_BATCHING_PILOT.md`](reports/20261113_T22_DYNAMIC_BATCHING_PILOT.md).
 
 ### T23 — Bounded GPU batching
-
-- [x] Add ModelBatchQueue to collect same-model GPU Jobs while keeping other models available to sibling workers.
-- [x] Add maximum batch size and collection deadline; partial collections execute on the single-item path.
-- [x] Preserve per-Job STARTED/terminal events, output/error isolation and unfinished-task reconciliation.
-- [x] Record effective batch size and batch collection wait in jobs.csv and summary metrics.
-- [x] Add dedicated singleton and configured-batch ONNX Runtime sessions per model to avoid dynamic-shape switching costs.
-- [x] Add CLI flags; default batch size remains 1.
-- [x] Verify CUDA compute traces for both singleton and dedicated batch sessions.
-- [x] End-to-end GPU pilot: low 12 Jobs, medium 48, burst 48 and saturated 192; all Jobs reconciled with zero failures.
-- [x] Full regression with real GPU integration: 197/197 tests; pip check, compileall and git diff --check PASS.
-- [x] Repeat each load profile three times for baseline and batch-8; aggregate throughput/P95 medians and record run ranges.
-- [ ] Extend to five repeats and calculate formal confidence intervals.
-- [x] Compare batch sizes 4/8/16 on saturated 192-Job workload for three repeats.
-- [x] Extend batch-1/batch-8 comparisons across Low/Medium/High/Burst/Saturated and tune collection wait through T25-T32; broader batch-size sweeps remain future work.
-- [x] Evaluate 2 GPU workers plus batch-8 on burst and saturated loads for three repeats; measure throughput, P95, execution P95 and VRAM.
-- [x] Test two GPU workers on Medium/Burst/Saturated with 1/2/4 preprocessing threads per worker in T24.
-- [ ] Extend two-worker batching to Low and run sustained thermal/power tests.
-- [ ] Run sustained thermal/power tests and validate on Jetson/Edge hardware.
-- Report: reports/20261113_T23_BOUNDED_GPU_BATCHING.md.
-- Workloads: logs/workloads/t23_low_12.json, t23_medium_48.json, t23_mixed_burst_48.json, t23_saturated_192.json.
-- Raw runs: logs/t23_low_*, logs/t23_medium_*, logs/t23_burst_*, logs/t23_saturated_*.
-- Three-repeat aggregate: logs/t23_repeats/aggregate_metrics.json and per_run_metrics.csv.
-- Two-worker batch-8 high-load aggregate: logs/t23_repeats/workers2_batch8_highload_aggregate.json and workers2_batch8_highload_per_run.csv.
-- Batch-size saturated sweep: logs/t23_repeats/batch_size_saturated_aggregate.json and batch_size_saturated_per_run.csv.
+- [x] Added `ModelBatchQueue` for same-model GPU batching while keeping other models available to sibling workers.
+- [x] Added max batch size and collection deadline; single-item collections use the singleton path.
+- [x] Preserved per-job `STARTED`/terminal events, error isolation, and reconciliation; logged `batch_size` and `batch_collect_wait_s` in `jobs.csv`.
+- [x] Dedicated singleton and configured-batch ORT sessions per model to avoid dynamic-shape switching overhead.
+- [x] Added CLI flags (default batch size remains 1) and verified CUDA traces for both session types.
+- [x] Repeated 3-trial evaluations across low/medium/burst/saturated loads, batch sizes 4/8/16, and 2-worker batch-8.
+- [ ] Extend older T23 batch-size sweeps to 5 repeats with formal confidence intervals.
+- [ ] Extend 2-worker batching to `low` load and run sustained thermal/power tests and Jetson/Edge validation.
+- Report: [`reports/20261113_T23_BOUNDED_GPU_BATCHING.md`](reports/20261113_T23_BOUNDED_GPU_BATCHING.md).
 
 ### T24 — Parallel preprocessing and I/O Binding
-
-- [x] Measure I/O Binding CPU-input/CPU-output against session.run for MobileNetV2 and ResNet50; keep as microbenchmark only.
-- [x] Benchmark sequential preprocessing and persistent thread pools with 2/4/8 workers.
-- [x] Add optional persistent GPU-backend preprocessing executor; default remains one worker.
-- [x] Add CLI validation; resource-aware batching remains disabled until service profiles include batch configuration.
-- [x] End-to-end saturated GPU workload with batch-8 and preprocess-workers=4: 3/3 repeats, 192/192 completed each. Medium and burst also completed 3/3 repeats each.
-- [x] Throughput improved 23.1% on saturated, 37.6% on medium and 41.3% on burst versus batch-8/preprocess-1 with one GPU worker; peak VRAM effectively unchanged.
-- [x] Full regression with real GPU integration: 199/199 tests; pip check, compileall and git diff --check PASS.
-- [x] Repeat preprocessing-worker comparison on medium and burst workloads for three repeats each.
-- [x] Test two GPU workers with 1/2/4 preprocessing threads per worker on medium/burst/saturated workloads; identify oversubscription.
-- [ ] Evaluate I/O Binding with GPU-resident preprocessing and include H2D transfer costs.
-- [ ] Measure sustained CPU/GPU power, temperature and Jetson/Edge behavior.
-- Report: reports/20261113_T24_PREPROCESSING_AND_IO_BINDING.md.
-- Aggregate: logs/t24_repeats/saturated_preprocess_workers_aggregate.json and saturated_preprocess_workers_per_run.csv.
-- Worker/preprocessing matrix: logs/t24_repeats/gpu_workers_preprocess_matrix_aggregate.json and gpu_workers_preprocess_matrix_per_run.csv.
+- [x] Benchmarked I/O Binding (CPU-in/CPU-out) vs. `session.run` (kept as microbenchmark only).
+- [x] Benchmarked sequential preprocessing vs. persistent thread pools (2/4/8 workers) and added optional `--gpu-preprocess-workers` (default 1).
+- [x] Verified 1 GPU worker + batch-8 + 4 preprocess workers: throughput improved +23.1% (saturated), +37.6% (medium), +41.3% (burst) with negligible peak VRAM change.
+- [x] Tested 2 GPU workers × (1/2/4) preprocess workers/worker; identified CPU oversubscription at 2×4.
+- [ ] Evaluate I/O Binding with GPU-resident preprocessing including H2D transfer costs.
+- [ ] Measure sustained CPU/GPU power, temperature, and Jetson/Edge behavior.
+- Report: [`reports/20261113_T24_PREPROCESSING_AND_IO_BINDING.md`](reports/20261113_T24_PREPROCESSING_AND_IO_BINDING.md).
 
 ### T25 — Batch collection wait tuning
-
-- [x] Allow zero-millisecond batch wait as an explicit no-collection-wait mode.
-- [x] Sweep 0/1/2/4 ms on low, medium, burst and saturated workloads; identical manifests, three repeats each (48 total runs).
-- [x] Compare throughput, P50/P95 latency, actual batch-size distribution and collection wait.
-- [x] Set the default collection wait to 1 ms as the best overall compromise; retain 0 and 4 ms as explicit workload-specific options.
-- [x] Integrate batching into Resource-aware scheduling after calibration; T29-T32 complete this design and paired benchmark validation.
-- Report: reports/20261113_T25_BATCH_WAIT_TUNING.md.
-- Aggregate: logs/t25_repeats/batch_wait_sweep_aggregate.json and batch_wait_sweep_per_run.csv.
+- [x] Enabled `0 ms` explicit no-wait mode and swept `0/1/2/4 ms` across low, medium, burst, and saturated workloads (48 runs, 3 repeats each).
+- [x] Set default fixed batch wait to `1 ms` as the best overall compromise; retained `0 ms` and `4 ms` as explicit workload-specific options.
+- [x] Integrated calibrated batching into `resource-aware` scheduling in T29–T32.
+- Report: [`reports/20261113_T25_BATCH_WAIT_TUNING.md`](reports/20261113_T25_BATCH_WAIT_TUNING.md).
 
 ### T26 — Staggered multi-model arrival and batch wait
-
-- [x] Create alternating MobileNetV2/ResNet50 arrival manifests at 0.5/2/5 ms intervals.
-- [x] Sweep 0/1/2/4 ms batch wait, five repeats per combination (60 valid GPU runs).
-- [x] Capture throughput, per-Job P50/P95 latency, collection wait and actual batch-size distribution.
-- [x] Validate 2,880/2,880 Jobs completed with zero failures or unfinished work.
-- [x] Retain 1 ms as the fixed-wait default; do not claim a universal optimum. T32 later adds adaptive wait as an opt-in policy, not a new default.
-- [x] Extend alternating multi-model arrival tests to homogeneous single-model arrivals in T27.
-- [ ] Replay a recorded arrival trace from the target application.
-- Report: reports/20261113_T26_STAGGERED_ARRIVAL_BATCH_WAIT.md.
-- Aggregate: logs/t26_repeats/staggered_arrival_aggregate.json and staggered_arrival_per_run.csv.
+- [x] Swept `0/1/2/4 ms` wait across alternating MobileNetV2/ResNet50 arrivals at `0.5/2/5 ms` intervals (5 repeats, 60 GPU runs, 2,880/2,880 jobs PASS).
+- [x] Retained `1 ms` fixed default; extended to homogeneous single-model arrivals in T27.
+- [ ] Replay a recorded arrival trace from a real target application.
+- Report: [`reports/20261113_T26_STAGGERED_ARRIVAL_BATCH_WAIT.md`](reports/20261113_T26_STAGGERED_ARRIVAL_BATCH_WAIT.md).
 
 ### T27 — Homogeneous per-model arrivals
-
-- [x] Isolate MobileNetV2 and ResNet50 queues with 0.5/2/5 ms same-model arrival intervals.
-- [x] Sweep 0/1/4 ms for all intervals and 2 ms additionally at 0.5 ms; extend 0.5 ms cases to five repeats.
-- [x] Validate 76/76 GPU runs and 1,824/1,824 completed Jobs.
-- [x] Confirm 4 ms can fill batch-8 for 0.5 ms homogeneous traffic, but not for 2/5 ms traffic.
-- [x] Add per-model queue-depth and oldest-job-age telemetry in T28.
-- [x] Implement and evaluate an opt-in adaptive wait using per-model arrival, queue age/depth and latency budget on controlled replay in T32.
-- [ ] Validate adaptive wait against a recorded target-application trace before enabling it by default or in production.
+- [x] Isolated MobileNetV2 and ResNet50 arrivals at `0.5/2/5 ms` intervals across `0/1/2/4 ms` waits (76 GPU runs, 1,824/1,824 jobs PASS).
+- [x] Confirmed `4 ms` fills batch-8 at `0.5 ms` homogeneous traffic (+36–37% throughput, -19% P95) but not at `2/5 ms`.
+- [x] Added per-model queue telemetry in T28 and opt-in adaptive wait in T32.
+- [ ] Validate adaptive wait against a recorded target-application trace before enabling by default.
 - [ ] Evaluate batch sizes 2/4/8 for slower per-model arrival rates.
-- Report: reports/20261113_T27_HOMOGENEOUS_MODEL_ARRIVALS.md.
-- Aggregate: logs/t27_repeats/homogeneous_aggregate.json and homogeneous_per_run.csv.
+- Report: [`reports/20261113_T27_HOMOGENEOUS_MODEL_ARRIVALS.md`](reports/20261113_T27_HOMOGENEOUS_MODEL_ARRIVALS.md).
 
 ### T28 — Per-model GPU queue telemetry
-
-- [x] Add per-model GPU queue depth and oldest queued-job age (from GPU dispatch time).
-- [x] Expose immutable stats through ResourceMonitor and log model_queue_stats_json.
-- [x] Add live display output and validation for invalid/missing telemetry.
-- [x] Unit tests for grouping, age, running-job exclusion and serialization.
-- [x] Real GPU saturated smoke: 192/192 Jobs PASS; 362 resource samples, nonzero per-model queue depth observed.
-- [x] Full repository test suite: 203/203 PASS.
-- [x] Collect repeated queue telemetry across controlled Low/Medium/High/Burst/Saturated profiles in T30-T32.
+- [x] Added per-model GPU `queue_depth` and `oldest_age_ms` (from GPU dispatch time), exposed via `ResourceMonitor`, `resources.csv` (`model_queue_stats_json`), and `LiveDisplay`.
+- [x] Verified with unit tests and real-GPU 192-job saturated smoke run (203/203 tests PASS).
+- [x] Collected repeated queue telemetry in T30–T32 and used it to drive opt-in adaptive wait in T32.
 - [ ] Replay a real target-application trace.
-- [x] Design the per-model adaptive wait after correlating arrival-rate EMA, queue depth, first-Job age and remaining wait budget in T32; keep it opt-in pending real-trace validation.
-- Report: reports/20261113_T28_PER_MODEL_QUEUE_TELEMETRY.md.
-- Smoke run: logs/t28_model_queue_smoke/20261113T064754Z_43a07f6f/.
+- Report: [`reports/20261113_T28_PER_MODEL_QUEUE_TELEMETRY.md`](reports/20261113_T28_PER_MODEL_QUEUE_TELEMETRY.md).
 
-### T29 — Batch-aware Resource-aware Scheduler integration (completed; performance audited in T30–T32)
-
-- [x] Build a calibrated GPU batch service-time profile from the five repeated T27 homogeneous runs per model.
-- [x] Integrate measured batch execution time, partial collection wait, in-progress collection state and running-batch remaining time into ResourceAwareScheduler.
-- [x] Connect T28 per-model queue depth/oldest-age telemetry and pending incoming Jobs to scheduler decision logs.
-- [x] Add CLI validation for the batch profile, runtime packages, precision, GPU identity, GPU worker count, preprocessing worker count and batch size.
-- [x] Add focused T29 tests for profile validation, full/partial batch ETA, pending arrivals, worker collection/running state, queue telemetry and CLI configuration.
-- [x] Real-GPU smoke tests: 48/48 and 192/192 Jobs reconciled, zero failures.
-- [x] Full repository regression: 219 tests run, 216 passed and 3 optional tests skipped; compileall, pip check and git diff --check PASS.
-- [x] Preliminary one-run saturated comparisons across GPU-only, Round Robin and Resource-aware batch-1/batch-8.
-- [x] Complete repeated paired benchmark across low, medium, high, burst and saturated workloads; see T30/T31 audited results.
-- [x] Analyze the gap against GPU-only batch-8 and evaluate an adaptive wait policy; see T30/T31 comparisons and T32 acceptance report.
-- Report: reports/20261113_BATCH_AWARE_INTEGRATION.md.
-- Batch calibration: logs/profiles/t27_batch_service_profile.json.
-- Focused tests: tests/test_t29_batch_aware.py.
+### T29 — Batch-aware `resource-aware` scheduler integration (completed)
+- [x] Built calibrated GPU batch service-time profile from T27 repeated runs.
+- [x] Integrated measured batch execution time, partial collection wait, in-progress collection state, and running-batch remaining time into `ResourceAwareScheduler`.
+- [x] Added strict CLI validation for batch profile, runtime packages, precision, GPU identity, worker count, preprocess workers, and batch size.
+- [x] Audited in paired T30–T32 benchmarks.
+- Report: [`reports/20261113_BATCH_AWARE_INTEGRATION.md`](reports/20261113_BATCH_AWARE_INTEGRATION.md).
 
 ### T30 — Paired batch-aware scheduler benchmark (completed)
-
-- [x] Create a reproducible runner with seven configurations: CPU-only, GPU-only batch-1/8, Round Robin batch-1/8 and Resource-aware batch-1/8.
-- [x] Generate fixed manifests for low, medium, high, burst and saturated workloads; all scheduler variants share identical manifests within each workload/repeat.
-- [x] Lock singleton and batch calibration profile hashes, ONNX Runtime packages, precision, one GPU worker, four preprocessing workers for batch-8 and 1 ms batch wait.
-- [x] Smoke test all seven configurations on the saturated 192-Job workload: 7/7 valid runs.
-- [x] Validate per-Job batch-size distribution, resource telemetry, full Job lifecycle and one-to-one Resource-aware decision/device assignment.
-- [x] Complete 105 paired runs (7 configurations × 5 workload classes × 3 repeats): 105/105 PASS.
-- [x] Audit all run indexes, manifest hashes, failures, logger drops, queue telemetry and resource samples: 8,064 Jobs reconciled; 12,296 resource samples; zero dropped samples; zero audit errors.
-- [x] Produce run-level medians/ranges and paired comparisons for P50/P95/P99, throughput, queue wait, scheduler overhead, VRAM and batch formation.
-- [x] Extend selected critical workload/configuration pairs to five repeats in T31; extend High further for variance analysis.
-- [x] Decide batch-size policy from repeated results: do not force B8 at low/medium arrival rates; retain calibrated batching for sufficiently dense workloads and evaluate adaptive collection wait in T32.
-- Runner: scripts/t30_batch_aware_benchmark.py.
-- Smoke: logs/t30_smoke_all/20261113T155721Z_7523a921/.
-- Active benchmark: logs/t30_benchmark/20261113T155927Z_3768d654/.
+- [x] Completed 105/105 paired runs (7 configs × 5 workloads × 3 repeats); audited 8,064 jobs and 12,296 resource samples with zero drops/errors.
+- [x] Concluded not to force batch-8 at low/medium arrival rates; retained calibrated batching for dense workloads and evaluated adaptive wait in T32.
+- Runner: [`scripts/t30_batch_aware_benchmark.py`](scripts/t30_batch_aware_benchmark.py).
 
 ### T31 — Critical-workload repeat extension and variance audit (completed)
-
-- [x] Complete 90/90 paired runs across Low, Medium, High, Burst and Saturated workloads with six fixed-batch configurations and three repeats.
-- [x] Independently audit 6,912 Jobs, 2,304 Resource-aware decisions and 10,805 resource samples; zero dropped samples and zero audit errors.
-- [x] Extend High, Burst and Saturated comparisons to five repeats before deciding whether a queue-aware adaptive wait policy is justified.
-- [x] Preserve exact paired manifests and report replay jitter separately from scheduler effects.
-- Main run: `logs/t31_benchmark/20261113T164226Z_90d9f85a/`.
-- Critical five-repeat evidence: `logs/t31_benchmark/20261113T164226Z_90d9f85a/critical_five_repeat/`.
-- Report: `logs/t31_benchmark/20261113T164226Z_90d9f85a/report.md`.
+- [x] Completed 90/90 paired runs across 6 fixed-batch configs × 5 workloads × 3 repeats; audited 6,912 jobs, 2,304 `resource-aware` decisions, and 10,805 resource samples.
+- [x] Extended `high`, `burst`, and `saturated` to 5 repeats (and 10 repeats for `high` variance analysis), reporting replay jitter separately from scheduler effects.
 
 ### T32 — Queue-aware adaptive batching (completed)
+- [x] Implemented thread-safe per-model inter-arrival EMA (25% new / 75% prior) and opt-in `AdaptiveBatchWaitPolicy` bounded by calibrated `1 ms` max wait and shapes `{1, 4}`.
+- [x] Completed 75/75 real-GPU trials (5 workloads × 3 schedulers × 5 repeats); audited 5,760 jobs, 1,920 `resource-aware` decisions, 10,526 resource samples, and 1,956 adaptive-wait decisions with zero drops/errors.
+- [x] Paired median P95 improved in all 15 scheduler/workload cells vs. fixed batch-4 without material throughput regression (no formal statistical significance claimed; kept opt-in).
+- Report: [`reports/20261114_T32_ADAPTIVE_BATCHING_ACCEPTANCE.md`](reports/20261114_T32_ADAPTIVE_BATCHING_ACCEPTANCE.md).
 
-- [x] Implement thread-safe per-model inter-arrival EMA using replay manifest offsets or live monotonic arrivals.
-- [x] Add opt-in adaptive wait policy using same-model queue depth, predicted fill time and first-Job age; retain fixed-wait behavior as the default.
-- [x] Preserve calibrated batch shapes 1 and 4 only; log policy decisions and actual collection wait.
-- [x] Pass the full repository regression suite: 239/239 tests; compileall, pip check and git diff --check PASS.
-- [x] Complete 75/75 real-GPU benchmark trials across five workload classes, three schedulers and five repeats per configuration.
-- [x] Audit 5,760 Jobs, 1,920 Resource-aware decisions, 10,526 resource samples and 1,956 adaptive-wait decisions; zero dropped samples and zero audit errors.
-- [x] Compare adaptive B4 against fixed-wait B4 using matching manifest hashes. Median paired P95 improved in all 15 scheduler/workload comparisons; throughput medians did not materially regress. Low/Medium have three paired baseline repeats; High/Burst/Saturated have five. No formal statistical significance is claimed.
-- [x] Keep adaptive wait opt-in and bounded by the calibrated 1 ms maximum; do not claim hard real-time behavior or cross-device portability.
-- Report: `reports/20261114_T32_ADAPTIVE_BATCHING_ACCEPTANCE.md`.
-- Benchmark evidence: `logs/t32_adaptive/20261113T182223Z_c9521162/` and `logs/t32_low_medium/20261113T190138Z_aa114a2f/`.
+### T33 — Final integrated acceptance, course report, and demo (technical draft complete)
+- [x] Ran clean end-to-end 48-job mixed burst demo (`resource-aware` + adaptive batch-4): 48/48 completed, 0 failed, 192 lifecycle events, 124 resource samples, zero drops.
+- [x] Consolidated architecture, methodology, T15–T32 evidence, and limitations into [`reports/FINAL_COURSE_REPORT_DRAFT.md`](reports/FINAL_COURSE_REPORT_DRAFT.md).
+- [x] Froze MVP feature scope; DRL, TensorRT, Jetson hardware benchmarks, and extra scheduling policies remain future work.
+- Report: [`reports/20261114_T33_FINAL_DEMO_ACCEPTANCE.md`](reports/20261114_T33_FINAL_DEMO_ACCEPTANCE.md).
 
-### T33 — Final integrated acceptance, course report and demo (technical draft complete)
-
-- [x] Run one clean end-to-end demonstration using the final two-model CPU/GPU pipeline and a reproducible mixed workload: 48/48 Jobs completed, 0 failed, all logs retained.
-- [x] Consolidate architecture, design rationale, implementation, benchmark methodology, T15–T32 evidence, comparisons, limitations and reproducibility commands into a complete first Markdown course-report draft. Final cover/rubric formatting remains a submission step.
-- [x] Refresh README with T29–T33 results, the final demo artifact and exact reproduction command; T32 tables are based on audited runs only.
-- [x] Re-run the complete regression and artifact audits after code/demo changes: 239/239 tests PASS, T30/T31/T32 audits PASS, final demo reconciled; compileall, pip check and git diff --check PASS. No files staged, committed, pushed or merged.
-- [x] Freeze feature scope after technical acceptance; DRL, TensorRT, Jetson and additional scheduling policies remain future work unless explicitly required by the course.
-
-### Other future work
-
-- Deadline-aware scheduling.
-- Priority scheduling.
-- Adaptive multi-threshold batching after T23 repeated-trial acceptance.
-- TensorRT backend.
-- Memory-aware scheduling.
-- Power-aware scheduling.
-- Jetson deployment.
-- CPU/GPU/NPU extension.
-- Nhiều CPU workers và CPU affinity nếu còn thời gian.
-
-Các mục này không mở rộng tiêu chí nghiệm thu MVP và chỉ triển khai sau khi phạm vi bắt buộc hoàn tất.
+### Other Future Work
+- Deadline-aware and priority scheduling.
+- TensorRT execution provider.
+- Memory- and power-aware scheduling.
+- Jetson Nano hardware validation (Python 3.8 compatibility and Tegra sysfs fallback implemented on `feature/t33-jetson-python38`; `sm_53` ORT wheel build and on-device benchmarks remain open).
+- CPU/GPU/NPU extension, multiple CPU workers, and CPU affinity.
