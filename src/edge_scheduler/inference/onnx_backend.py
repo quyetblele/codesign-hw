@@ -62,6 +62,8 @@ class OnnxBackend:
         batch_warmup_size: int = 1,
         preprocess_workers: int = 1,
         model_ids: tuple[str, ...] | None = None,
+        gpu_mem_limit_mb: int | None = None,
+        cuda_arena_extend_strategy: str | None = None,
     ) -> None:
         if not isinstance(device, Device):
             raise ValueError("device must be Device.CPU or Device.GPU")
@@ -74,6 +76,17 @@ class OnnxBackend:
         ):
             if type(value) is not int or value < minimum:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
+        if gpu_mem_limit_mb is not None and (
+            type(gpu_mem_limit_mb) is not int or gpu_mem_limit_mb < 1
+        ):
+            raise ValueError("gpu_mem_limit_mb must be an integer >= 1")
+        if cuda_arena_extend_strategy is not None and cuda_arena_extend_strategy not in {
+            "kNextPowerOfTwo",
+            "kSameAsRequested",
+        }:
+            raise ValueError(
+                "cuda_arena_extend_strategy must be kNextPowerOfTwo or kSameAsRequested"
+            )
         if type(use_tf32) is not bool:
             raise ValueError("use_tf32 must be bool")
         if cudnn_conv_algo_search not in {"EXHAUSTIVE", "HEURISTIC", "DEFAULT"}:
@@ -91,10 +104,16 @@ class OnnxBackend:
         self.cudnn_conv_algo_search = cudnn_conv_algo_search
         self.batch_warmup_size = batch_warmup_size
         self.preprocess_workers = preprocess_workers
+        self.gpu_mem_limit_mb = gpu_mem_limit_mb
+        self.cuda_arena_extend_strategy = cuda_arena_extend_strategy
         if device is Device.CPU and (batch_warmup_size != 1 or preprocess_workers != 1):
             raise ValueError(
                 "batch warmup and parallel preprocessing are only supported for GPU backends"
             )
+        if device is Device.CPU and (
+            gpu_mem_limit_mb is not None or cuda_arena_extend_strategy is not None
+        ):
+            raise ValueError("CUDA memory options are only supported for GPU backends")
         if preprocess_workers > 1 and batch_warmup_size == 1:
             raise ValueError("parallel preprocessing requires batch_warmup_size > 1")
         self.model_ids = tuple(MODEL_REGISTRY) if model_ids is None else tuple(model_ids)
@@ -206,6 +225,10 @@ class OnnxBackend:
                         "device_id": self.device_id,
                         "cudnn_conv_algo_search": self.cudnn_conv_algo_search,
                     }
+                    if self.gpu_mem_limit_mb is not None:
+                        provider_options["gpu_mem_limit"] = self.gpu_mem_limit_mb * 1_000_000
+                    if self.cuda_arena_extend_strategy is not None:
+                        provider_options["arena_extend_strategy"] = self.cuda_arena_extend_strategy
                     if _ort_version_at_least(1, 18):
                         provider_options["use_tf32"] = int(self.use_tf32)
                     providers = [

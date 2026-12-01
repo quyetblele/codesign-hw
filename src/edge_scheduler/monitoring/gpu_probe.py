@@ -28,6 +28,8 @@ class GPUProbe:
         self._initialized = False
         self._unavailable = "not_started"
         self._tegra_load_path: Path | None = None
+        self._tegra_memory_fallback = False
+        self._tegra_util_fallback = False
         self.metadata = {}
 
     @staticmethod
@@ -53,14 +55,15 @@ class GPUProbe:
             path = Path(candidate)
             if path.exists():
                 self._tegra_load_path = path
-                self.metadata["name"] = "NVIDIA Tegra GPU (sysfs)"
+                self.metadata.setdefault("name", "NVIDIA Tegra GPU (sysfs)")
                 self.metadata["tegra_load_path"] = str(path)
-                self._unavailable = "tegra_sysfs_active"
+                if self._handle is None:
+                    self._unavailable = "tegra_sysfs_active"
                 return True
         return False
 
     def start(self) -> None:
-        if self._initialized:
+        if self._initialized or self._tegra_load_path is not None:
             return
         self.metadata = {
             "nvml_index": self.index,
@@ -68,6 +71,8 @@ class GPUProbe:
             "memory_unit": "MB (bytes / 1000000)",
         }
         self._tegra_load_path = None
+        self._tegra_memory_fallback = False
+        self._tegra_util_fallback = False
         if not self.enabled:
             self._unavailable = "disabled"
             return
@@ -123,26 +128,38 @@ class GPUProbe:
         if self._handle is None:
             return ProbeReading(values, dict.fromkeys(GPU_METRICS, self._unavailable))
         errors = {}
-        unsupported = False
-        try:
-            memory = self.api.nvmlDeviceGetMemoryInfo(self._handle)
-            if not (
-                memory.total > 0
-                and 0 <= memory.free <= memory.total
-                and 0 <= memory.used <= memory.total
-            ):
-                raise ValueError("invalid GPU memory metrics")
-            values.update(
-                gpu_memory_total_mb=memory.total / MB,
-                gpu_memory_used_mb=memory.used / MB,
-                gpu_memory_free_mb=memory.free / MB,
-            )
-        except Exception as exc:
-            reason = self._reason(exc)
+        if self._tegra_memory_fallback:
             for key in GPU_METRICS[:-1]:
-                errors[key] = reason
-            unsupported = reason == "not_supported"
-        if self._tegra_load_path is not None:
+                errors[key] = "tegra_unified_memory"
+        else:
+            try:
+                memory = self.api.nvmlDeviceGetMemoryInfo(self._handle)
+                if not (
+                    memory.total > 0
+                    and 0 <= memory.free <= memory.total
+                    and 0 <= memory.used <= memory.total
+                ):
+                    raise ValueError("invalid GPU memory metrics")
+                values.update(
+                    gpu_memory_total_mb=memory.total / MB,
+                    gpu_memory_used_mb=memory.used / MB,
+                    gpu_memory_free_mb=memory.free / MB,
+                )
+            except Exception as exc:
+                reason = self._reason(exc)
+                if (
+                    reason == "not_supported"
+                    and not self._api_injected
+                    and self._try_tegra_fallback()
+                ):
+                    self._tegra_memory_fallback = True
+                    for key in GPU_METRICS[:-1]:
+                        errors[key] = "tegra_unified_memory"
+                else:
+                    for key in GPU_METRICS[:-1]:
+                        errors[key] = reason
+
+        if self._tegra_util_fallback:
             self._read_tegra_utilization(values, errors)
         else:
             try:
@@ -153,19 +170,22 @@ class GPUProbe:
                     errors["gpu_utilization_pct"] = "invalid_value"
             except Exception as exc:
                 reason = self._reason(exc)
-                errors["gpu_utilization_pct"] = reason
-                unsupported = unsupported or reason == "not_supported"
-
-        if unsupported and not self._api_injected and self._try_tegra_fallback():
-            if any(errors.get(key) == "not_supported" for key in GPU_METRICS[:-1]):
-                for key in GPU_METRICS[:-1]:
-                    values[key] = None
-                    errors[key] = "tegra_unified_memory"
-            self._read_tegra_utilization(values, errors)
+                if (
+                    reason == "not_supported"
+                    and not self._api_injected
+                    and self._try_tegra_fallback()
+                ):
+                    self._tegra_util_fallback = True
+                    self._read_tegra_utilization(values, errors)
+                else:
+                    errors["gpu_utilization_pct"] = reason
         return ProbeReading(values, errors)
 
     def close(self) -> None:
         self._handle = None
+        self._tegra_load_path = None
+        self._tegra_memory_fallback = False
+        self._tegra_util_fallback = False
         if self._initialized:
             self._initialized = False
             self.api.nvmlShutdown()

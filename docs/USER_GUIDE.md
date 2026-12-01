@@ -30,7 +30,7 @@ make -C /home/yoo/HDH help
 
 ## 2. Environment Setup
 
-The codebase supports **Python >= 3.8** (verified on Python 3.8–3.10 Linux/WSL2 x86_64, with Python 3.8 and Tegra sysfs compatibility for Jetson Nano).
+The codebase is locked to **Python `==3.8.0`** (supporting x86_64 Linux/WSL2 dev/laptop environments and Jetson Nano with ONNX Runtime GPU `1.10.0` + Tegra sysfs telemetry).
 
 > **Important:** Install only **one** ONNX Runtime distribution per virtual environment (`onnxruntime` **or** `onnxruntime-gpu`, never both).
 
@@ -61,17 +61,17 @@ CPU-only mode supports `make run POLICY=cpu-only`, `make profile DEVICE=cpu`, `m
 
 ### 2.3 Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / `sm_53`)
 
-Create an isolated CPython 3.8 virtual environment (never replace system Python):
+Create an isolated CPython 3.8.0 virtual environment (never replace system Python):
 
 ```bash
 python3.8 -m venv .venv
 .venv/bin/python -m pip install -r requirements-jetson.txt
-.venv/bin/python -m pip install --no-deps /path/to/verified_onnxruntime_gpu_cp38_aarch64.whl
+.venv/bin/python -m pip install --no-deps /path/to/onnxruntime_gpu-1.10.0-cp38-cp38-linux_aarch64.whl
 .venv/bin/python -m pip install --no-deps -e .
 ```
 
 - Do **not** install `nvidia-ml-py` or `nvidia-*-cu12` wheels on JetPack 4. `GPUProbe` automatically falls back to Tegra sysfs (`/sys/devices/gpu.0/load` or `/sys/devices/platform/gpu.0/load`) for GPU utilization and marks discrete VRAM metrics as `tegra_unified_memory` (never fabricated as `0`).
-- Verify that your aarch64 ONNX Runtime wheel includes CUDA `sm_53` kernels for Jetson Nano; pass `--no-deps` to preserve the pinned `numpy==1.24.4`.
+- Install the Jetson Nano `onnxruntime-gpu 1.10.0` (`cp38` aarch64) wheel with `--no-deps` to preserve the pinned `numpy==1.24.4`.
 
 ### 2.4 Model & Sample Assets
 

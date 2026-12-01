@@ -1,4 +1,4 @@
-# Development/test environment: CPython 3.8, Linux x86_64.
+# Development/test environment: CPython 3.8.0, Linux x86_64.
 # The GPU wheel expects a compatible CUDA/cuDNN system installation.
 numpy==1.24.4
 Pillow==10.4.0

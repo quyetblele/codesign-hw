@@ -27,6 +27,7 @@ class FakeBackend:
         self.closed = False
         self.prepare_error = False
         self.session_providers = {}
+        self.release_infer = None
 
     def prepare(self):
         if self.prepare_error:
@@ -34,7 +35,11 @@ class FakeBackend:
         self.prepared = True
 
     def infer(self, model_id, input_ref):
-        time.sleep(0.01)
+        if self.release_infer is not None:
+            if not self.release_infer.wait(timeout=30.0):
+                raise TimeoutError("test inference gate was never released")
+        else:
+            time.sleep(0.01)
         if input_ref == "missing.jpg":
             raise FileNotFoundError(input_ref)
         output = np.zeros((1, 1000), np.float32)
@@ -168,6 +173,10 @@ class MainPipelineTest(unittest.TestCase):
         original_close = Controller.close
         original_wait = Controller.wait_all
         checkpoints, waits, closes = [], [], []
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.cpu.release_infer = release
+        self.gpu.release_infer = release
 
         def wait(controller, timeout):
             waits.append(timeout)
@@ -178,6 +187,7 @@ class MainPipelineTest(unittest.TestCase):
             if len(closes) == 1:
                 raise TimeoutError("test drain timeout")
             checkpoints.append(json.loads(next(self.directory.glob("*/summary.json")).read_text()))
+            release.set()
             return original_close(controller, timeout)
 
         with patch.object(Controller, "wait_all", wait), patch.object(Controller, "close", close):
@@ -185,6 +195,7 @@ class MainPipelineTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(checkpoints[0]["status"], "draining")
         self.assertEqual(len(checkpoints[0]["jobs"]["unfinished_job_ids"]), 6)
+        self.assertEqual(report["jobs"]["completed_jobs"], 6)
         self.assertTrue(report["jobs"]["reconciled"])
         self.assert_closed(report)
 
@@ -319,12 +330,60 @@ class MainPipelineTest(unittest.TestCase):
         for arguments in (["--jobs", "0"], ["--monitor-interval", "nan"],
                           ["--shutdown-timeout", "inf"], ["--models", "unknown"],
                           ["--input", "/absolute/image.jpg"],
-                          ["--no-gpu-telemetry", "--require-gpu-metrics"]):
+                          ["--no-gpu-telemetry", "--require-gpu-metrics"],
+                          ["--scheduler", "cpu-only", "--gpu-mem-limit-mb", "512"],
+                          ["--scheduler", "cpu-only", "--cuda-arena-extend-strategy", "kSameAsRequested"]):
             with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as raised:
                     app.parse_args(arguments)
                 self.assertEqual(raised.exception.code, 2)
         self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_single_model_cli_and_manifest_pass_active_model_ids_and_cuda_memory_options(self):
+        with patch.object(app, "CPUBackend", return_value=self.cpu) as cpu_cls:
+            with patch.object(app, "GPUBackend", return_value=self.gpu) as gpu_cls:
+                code, directory, report = self.run_main(
+                    "--models", "mobilenetv2",
+                    "--cudnn-conv-algo-search", "HEURISTIC",
+                    "--gpu-mem-limit-mb", "512",
+                    "--cuda-arena-extend-strategy", "kSameAsRequested",
+                )
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["prepared_models"], ["mobilenetv2"])
+        self.assertEqual(cpu_cls.call_args.kwargs["model_ids"], ("mobilenetv2",))
+        self.assertEqual(gpu_cls.call_args.kwargs["model_ids"], ("mobilenetv2",))
+        self.assertEqual(gpu_cls.call_args.kwargs["cudnn_conv_algo_search"], "HEURISTIC")
+        self.assertEqual(gpu_cls.call_args.kwargs["gpu_mem_limit_mb"], 512)
+        self.assertEqual(gpu_cls.call_args.kwargs["cuda_arena_extend_strategy"], "kSameAsRequested")
+        self.assertNotIn("gpu_mem_limit_mb", cpu_cls.call_args.kwargs)
+        self.assertNotIn("cuda_arena_extend_strategy", cpu_cls.call_args.kwargs)
+        config = json.loads((directory / "config.json").read_text())
+        self.assertEqual(config["cuda_cudnn_conv_algo_search"], "HEURISTIC")
+
+        from edge_scheduler.workload.manifest import WorkloadItem, WorkloadManifest
+
+        manifest_path = self.directory / "single_model_manifest.json"
+        WorkloadManifest(
+            "batch", 0, (WorkloadItem("m1", "resnet50", "inputs/test.jpg", 0.0),)
+        ).save(manifest_path)
+        manifest_out = self.directory / "manifest_run"
+        manifest_out.mkdir()
+        with patch.object(app, "CPUBackend", return_value=self.cpu) as cpu_cls:
+            with patch.object(app, "GPUBackend", return_value=self.gpu) as gpu_cls:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = app.main([
+                        "--manifest", str(manifest_path),
+                        "--warmup", "1",
+                        "--monitor-interval", "0.01",
+                        "--no-gpu-telemetry",
+                        "--output-dir", str(manifest_out),
+                    ])
+        run_dir = next(path for path in manifest_out.iterdir() if path.is_dir())
+        manifest_report = json.loads((run_dir / "summary.json").read_text())
+        self.assertEqual(code, 0, manifest_report)
+        self.assertEqual(manifest_report["prepared_models"], ["resnet50"])
+        self.assertEqual(cpu_cls.call_args.kwargs["model_ids"], ("resnet50",))
+        self.assertEqual(gpu_cls.call_args.kwargs["model_ids"], ("resnet50",))
 
 
 class RunResultsTest(unittest.TestCase):

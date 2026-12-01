@@ -1,7 +1,7 @@
 # System Specification — CPU–GPU AI Inference Scheduler (`edge-ai-scheduler`)
 
 **Status:** Living Source of Truth  
-**Scope:** Core runtime, scheduling policies, ONNX backends, telemetry, workload replay, offline reporting, and cross-platform compatibility (x86_64 Linux/WSL2 + Jetson Nano / Python >= 3.8).  
+**Scope:** Core runtime, scheduling policies, ONNX backends, telemetry, workload replay, offline reporting, and cross-platform compatibility (x86_64 Linux/WSL2 + Jetson Nano / Python == 3.8.0).
 **Related docs:** [Architecture Guide](ARCHITECTURE.md) · [Learning Path](LEARNING_PATH.md) · [User Guide](USER_GUIDE.md) · [Feature Spec Template](specs/_TEMPLATE.md)
 
 ---
@@ -110,13 +110,13 @@ Every PR and code agent change must satisfy these invariants (`INV-1`..`INV-7`):
 
 ## 5. Target Environments & Compatibility Matrix
 
-All source code in `src/` and `tests/` must remain **Python >= 3.8 compatible** (`from __future__ import annotations`, Ruff `target-version = "py38"`).
+All source code in `src/` and `tests/` is locked to **Python `==3.8.0`** (`requires-python = "==3.8.0"`, `from __future__ import annotations`, Ruff `target-version = "py38"`).
 
 | Environment | Python | ONNX Runtime / Telemetry | Requirements File | Notes |
 |---|---|---|---|---|
-| **x86_64 Linux / WSL2 + NVIDIA GPU** (primary dev & benchmark) | 3.8 – 3.10 | `onnxruntime-gpu` + `nvidia-ml-py` (`pynvml`) | `requirements.txt` (3.8 pin) or editable `.[gpu,dev]` | Never install both `onnxruntime` and `onnxruntime-gpu` in one venv. Map `CUDA_VISIBLE_DEVICES` with `--gpu-uuid` or pass `--no-gpu-telemetry`. |
-| **x86_64 CPU-only** | 3.8 – 3.10 | `onnxruntime` (`CPUExecutionProvider`) | `pip install -e ".[cpu,dev]"` | Supports `cpu-only` pipeline, CPU profiling (`DEVICE=cpu`), and full CPU-safe unit suite. |
-| **Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell `sm_53`)** | 3.8 (isolated venv) | Verified `sm_53` aarch64 ORT wheel (`--no-deps`); Tegra sysfs GPU load (`/sys/devices/gpu.0/load`) | `requirements-jetson.txt` | Never replace system Python; never install generic PyPI CUDA 12 wheels or `nvidia-ml-py`. Confirm `sm_53` kernel support before deploying a Jetson Zoo wheel. |
+| **x86_64 Linux / WSL2 + NVIDIA GPU** (dev/laptop) | `3.8.0` | `onnxruntime-gpu==1.16.3` + `nvidia-ml-py==12.535.161` (`pynvml`) | `requirements.txt` or editable `.[gpu,dev]` | Never install both `onnxruntime` and `onnxruntime-gpu` in one venv. Map `CUDA_VISIBLE_DEVICES` with `--gpu-uuid` or pass `--no-gpu-telemetry`. |
+| **x86_64 CPU-only** (dev/laptop) | `3.8.0` | `onnxruntime==1.16.3` (`CPUExecutionProvider`) | `pip install -e ".[cpu,dev]"` | Supports `cpu-only` pipeline, CPU profiling (`DEVICE=cpu`), and full CPU-safe unit suite. |
+| **Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell `sm_53`)** | `3.8.0` (isolated venv) | `onnxruntime-gpu 1.10.0` (`cp38` aarch64 wheel, `--no-deps`); Tegra sysfs GPU load (`/sys/devices/gpu.0/load`) | `requirements-jetson.txt` | Never replace system Python; never install generic PyPI CUDA 12 wheels or `nvidia-ml-py`. Pass `--no-deps` to preserve pinned NumPy. |
 
 ---
 
@@ -169,7 +169,7 @@ git diff --check
 ---
 
 ## 8. Open Engineering Decisions
-- **Jetson Nano ORT `sm_53` build:** Verify or natively build a CUDA 10.2 `sm_53`-compatible ORT wheel for JetPack 4.6.x before collecting Jetson benchmark evidence.
+- **Jetson Nano ORT `1.10.0` validation:** Validate the Jetson Nano `onnxruntime-gpu 1.10.0` (`cp38`, CUDA 10.2 / `sm_53`) deployment on Python `3.8.0` and collect hardware-specific calibration/benchmark evidence.
 - **Real application arrival trace:** Validate opt-in `--adaptive-gpu-batch-wait` against a recorded target-application trace before considering making it a default.
 - **Dataset redistribution rights:** Keep the local Caltech-101 sample out of Git/submission archives until redistribution rights are confirmed; prefer licensed datasets with attribution.
 - **Future extensions (separate specs required):** TensorRT execution provider, deadline/priority scheduling, GPU-resident preprocessing with H2D/D2H accounting, CUPTI kernel-level profiling, sustained power/thermal characterization.

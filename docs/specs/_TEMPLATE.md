@@ -33,7 +33,7 @@ Confirm compliance with [`docs/SPEC.md`](../SPEC.md):
 - [ ] **`INV-2` No fabricated metrics:** Unavailable telemetry stays `None` + error reason.
 - [ ] **`INV-3` Precision & profile integrity:** No TF32/version/hardware mixing; parity `rtol=1e-4, atol=1e-4`.
 - [ ] **`INV-4` Bounded logging:** No disk I/O on snapshot readers; backpressure/fsync preserved.
-- [ ] **Python `>=3.8` compatibility:** Uses `from __future__ import annotations`, passes Ruff (`py38`).
+- [ ] **Python `==3.8.0` compatibility:** Uses `from __future__ import annotations`, passes Ruff (`py38`).
 
 ## 5. Hardware & Environment Assumptions
 List target platform(s) (x86_64 GPU, CPU-only, Jetson Nano), required dependencies (`requirements*.txt`), and memory/VRAM expectations.

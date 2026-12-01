@@ -107,7 +107,7 @@ class CollectorTest(unittest.TestCase):
                       input_ref="input.jpg", scheduler_overhead_s=0.001)
             self.emit(EventKind.COMPLETED, base + 3, job_id, device=Device.CPU,
                       input_ref="input.jpg", top1_class=4, scheduler_overhead_s=0.001)
-        self.collector.flush()
+        self.collector.flush(timeout_s=30.0)
         stats = self.collector.stats
         self.assertEqual(stats["written_events"], jobs * 4)
         self.assertEqual(stats["dropped_events"], 0)

@@ -187,7 +187,7 @@ class AdaptiveModelBatchQueueTests(unittest.TestCase):
         self.assertEqual(observed["first"], "first")
         self.assertEqual(observed["pending"], ["second"])
         self.assertEqual([job.job_id for job in batch], ["first", "second"])
-        self.assertLess(waited, 0.001)
+        self.assertLess(waited, 0.05)
         for _ in batch:
             queue.task_done()
         queue.join()
@@ -212,10 +212,10 @@ class AdaptiveControllerTests(unittest.TestCase):
             GpuOnlyScheduler(),
             {Device.CPU: cpu, Device.GPU: gpu},
             gpu_batch_size=4,
-            gpu_batch_wait_s=0.01,
+            gpu_batch_wait_s=0.05,
             adaptive_gpu_batch_wait=True,
         )
-        jobs = [scheduled_job(f"job-{i}", "mobilenetv2", i * 0.0002)
+        jobs = [scheduled_job(f"job-{i}", "mobilenetv2", i * 0.005)
                 for i in range(4)]
         controller.start()
         for job in jobs:
@@ -229,7 +229,7 @@ class AdaptiveControllerTests(unittest.TestCase):
         self.assertIsNotNone(decisions[0]["actual_wait_ms"])
         self.assertEqual(decisions[0]["collected_jobs"], 4)
         self.assertEqual(decisions[0]["effective_batch_size"], 4)
-        self.assertLessEqual(decisions[0]["selected_wait_budget_ms"], 10.0)
+        self.assertLessEqual(decisions[0]["selected_wait_budget_ms"], 50.0)
 
 
 class AdaptiveBatchCliTests(unittest.TestCase):

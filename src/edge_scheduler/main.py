@@ -75,25 +75,36 @@ def create_run_directory(args) -> Path:
                   memory_unit=MEMORY_UNIT, resource_scope="OS-visible CPU/RAM; whole-process RSS; whole selected GPU",
                   timing_scope="job timestamps exclude prepare/warmup; execution includes preprocessing, transfer and validation",
                   python=sys.version, platform=platform.platform(),
-                  cuda_cudnn_conv_algo_search=CUDA_CUDNN_CONV_ALGO_SEARCH,
+                  cuda_cudnn_conv_algo_search=getattr(
+                      args, "cudnn_conv_algo_search", CUDA_CUDNN_CONV_ALGO_SEARCH
+                  ),
                   packages=runtime_packages())
     write_json(directory / "config.json", config)
     mark_latest(directory, "pipeline", "running")
     return directory
 
 
-def build_pipeline(args, directory: Path) -> Pipeline:
+def build_pipeline(args, directory: Path, *, model_ids: tuple[str, ...] | None = None) -> Pipeline:
     """Construct backends, scheduler, controller and monitoring components."""
     registry, phase = WorkerRegistry(), Phase()
+    cudnn_algo = getattr(args, "cudnn_conv_algo_search", CUDA_CUDNN_CONV_ALGO_SEARCH)
+    effective_models = (
+        tuple(dict.fromkeys(getattr(args, "models", tuple(MODEL_REGISTRY))))
+        if model_ids is None
+        else tuple(dict.fromkeys(model_ids))
+    )
     options = {"root": args.root, "warmup_runs": args.warmup,
                "intra_op_num_threads": args.threads, "device_id": args.device_id,
                "profile_dir": directory / "profiles" if args.profile else None,
                "use_tf32": args.cuda_tf32,
-               "cudnn_conv_algo_search": CUDA_CUDNN_CONV_ALGO_SEARCH}
+               "cudnn_conv_algo_search": cudnn_algo,
+               "model_ids": effective_models}
     gpu_options = {
         **options,
         "batch_warmup_size": args.gpu_batch_size,
         "preprocess_workers": args.gpu_preprocess_workers,
+        "gpu_mem_limit_mb": getattr(args, "gpu_mem_limit_mb", None),
+        "cuda_arena_extend_strategy": getattr(args, "cuda_arena_extend_strategy", None),
     }
     backend_pools = {
         Device.CPU: (MonitoredBackend(CPUBackend(**options), registry, "cpu-0"),),
@@ -113,7 +124,7 @@ def build_pipeline(args, directory: Path) -> Pipeline:
             raise ValueError("legacy T11 profile lacks precision/runtime metadata; recalibrate with the current profiling CLI")
         if service_profile.cuda_tf32 != args.cuda_tf32:
             raise ValueError("T11 cuda_tf32 does not match pipeline --cuda-tf32; recalibrate or match the mode")
-        if service_profile.cuda_cudnn_conv_algo_search != CUDA_CUDNN_CONV_ALGO_SEARCH:
+        if service_profile.cuda_cudnn_conv_algo_search != cudnn_algo:
             raise ValueError("T11 cuDNN algorithm search does not match the pipeline; recalibrate")
         current_packages = runtime_packages()
         mismatched = [name for name, value in current_packages.items()
@@ -126,7 +137,7 @@ def build_pipeline(args, directory: Path) -> Pipeline:
             batch_profile = BatchServiceTimeProfile.from_file(args.batch_service_profile)
             if batch_profile.cuda_tf32 != args.cuda_tf32:
                 raise ValueError("batch profile cuda_tf32 does not match pipeline; recalibrate")
-            if batch_profile.cuda_cudnn_conv_algo_search != CUDA_CUDNN_CONV_ALGO_SEARCH:
+            if batch_profile.cuda_cudnn_conv_algo_search != cudnn_algo:
                 raise ValueError("batch profile cuDNN algorithm search does not match pipeline; recalibrate")
             if batch_profile.packages != current_packages:
                 raise ValueError("batch profile runtime package versions do not match this pipeline; recalibrate")
@@ -264,12 +275,15 @@ def run_pipeline(args, directory: Path) -> dict:
               "requested_jobs": args.jobs, "errors": [], "interrupted": False}
     pipeline = None
     replay_records = []
+    active_models: tuple[str, ...] = tuple(MODEL_REGISTRY)
     try:
         manifest = create_workload(args)
         manifest.save(directory / "workload.json")
         report["requested_jobs"] = len(manifest.items)
         report["manifest_sha256"] = manifest.sha256
-        pipeline = build_pipeline(args, directory)
+        active_models = tuple(dict.fromkeys(item.model_id for item in manifest.items))
+        report["prepared_models"] = list(active_models)
+        pipeline = build_pipeline(args, directory, model_ids=active_models)
         pipeline.phase.set("prepare")
         pipeline.monitor.start()
         if pipeline.display:
@@ -385,7 +399,7 @@ def run_pipeline(args, directory: Path) -> dict:
                         gpu_profiles = report["profiles"]["gpu"]
                         worker_profiles = gpu_profiles.get("workers", {}).values() if "workers" in gpu_profiles else (gpu_profiles,)
                         for worker_profile in worker_profiles:
-                            for model in MODEL_REGISTRY:
+                            for model in active_models:
                                 if not worker_profile.get(model, {}).get("cuda_compute_verified"):
                                     raise RuntimeError(f"no CUDA compute trace for {model}")
                                 if args.gpu_batch_size > 1:

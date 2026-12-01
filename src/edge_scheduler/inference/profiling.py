@@ -156,16 +156,22 @@ def run_trial(config: dict, directory: Path) -> int:
         ):
             raise RuntimeError(f"GPU memory required: {dict(baseline.errors)}")
         backend_type = CPUBackend if device == "cpu" else GPUBackend
-        backend = backend_type(
-            root=config["root"],
-            model_ids=(model,),
-            warmup_runs=config["warmup"],
-            intra_op_num_threads=config["threads"],
-            device_id=config["device_id"],
-            use_tf32=config["cuda_tf32"],
-            cudnn_conv_algo_search=config["cuda_cudnn_conv_algo_search"],
-            profile_dir=directory / "traces" if config["verify_cuda"] else None,
-        )
+        backend_kwargs = {
+            "root": config["root"],
+            "model_ids": (model,),
+            "warmup_runs": config["warmup"],
+            "intra_op_num_threads": config["threads"],
+            "device_id": config["device_id"],
+            "use_tf32": config["cuda_tf32"],
+            "cudnn_conv_algo_search": config["cuda_cudnn_conv_algo_search"],
+            "profile_dir": directory / "traces" if config["verify_cuda"] else None,
+        }
+        if device == "gpu":
+            backend_kwargs["gpu_mem_limit_mb"] = config.get("gpu_mem_limit_mb")
+            backend_kwargs["cuda_arena_extend_strategy"] = config.get(
+                "cuda_arena_extend_strategy"
+            )
+        backend = backend_type(**backend_kwargs)
         phase.set("prepare_warmup")
         started = time.monotonic()
         backend.prepare()
@@ -437,6 +443,24 @@ def main(argv=None):
     parser.add_argument(
         "--cuda-tf32", action="store_true", help="allow TF32 math for GPU profiling; default is off"
     )
+    parser.add_argument(
+        "--cudnn-conv-algo-search",
+        choices=("EXHAUSTIVE", "HEURISTIC", "DEFAULT"),
+        default=CUDA_CUDNN_CONV_ALGO_SEARCH,
+        help="cuDNN convolution algorithm search mode for CUDAExecutionProvider",
+    )
+    parser.add_argument(
+        "--gpu-mem-limit-mb",
+        type=positive_int,
+        default=None,
+        help="optional CUDAExecutionProvider memory limit per GPU session in decimal MB",
+    )
+    parser.add_argument(
+        "--cuda-arena-extend-strategy",
+        choices=("kNextPowerOfTwo", "kSameAsRequested"),
+        default=None,
+        help="optional CUDAExecutionProvider arena extend strategy",
+    )
     parser.add_argument("--gpu-index", type=int, default=0)
     parser.add_argument("--gpu-uuid")
     parser.add_argument(
@@ -463,6 +487,10 @@ def main(argv=None):
         parser.error("input must be a nonempty project-relative image path")
     if args.require_gpu_metrics and (args.device == "cpu" or args.no_gpu_telemetry):
         parser.error("require-gpu-metrics requires GPU with telemetry enabled")
+    if args.device == "cpu" and (
+        args.gpu_mem_limit_mb is not None or args.cuda_arena_extend_strategy is not None
+    ):
+        parser.error("CUDA memory options require GPU profiling")
     if (
         args.device != "cpu"
         and os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -485,7 +513,7 @@ def main(argv=None):
         clock="time.monotonic",
         python=sys.version,
         platform=platform.platform(),
-        cuda_cudnn_conv_algo_search=CUDA_CUDNN_CONV_ALGO_SEARCH,
+        cuda_cudnn_conv_algo_search=args.cudnn_conv_algo_search,
         cpu=platform.processor(),
         logical_cpus=os.cpu_count(),
         batch_size=1,

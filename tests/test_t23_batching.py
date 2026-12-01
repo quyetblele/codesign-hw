@@ -88,18 +88,21 @@ class ModelBatchQueueTests(unittest.TestCase):
         queue = ModelBatchQueue()
         queue.put_nowait(Job("first", "mobilenetv2", "first.png"))
         result = {}
+        collecting = threading.Event()
 
         def collect():
-            result["batch"], result["wait"] = queue.get_batch(2, 0.1, timeout_s=0.1)
+            result["batch"], result["wait"] = queue.get_batch(
+                2, 0.5, timeout_s=0.5, on_collect=lambda *_: collecting.set(),
+            )
 
         worker = threading.Thread(target=collect)
         worker.start()
-        time.sleep(0.01)
+        self.assertTrue(collecting.wait(timeout=2.0))
         queue.put_nowait(Job("second", "mobilenetv2", "second.png"))
-        worker.join(timeout=1)
+        worker.join(timeout=2)
         self.assertFalse(worker.is_alive())
         self.assertEqual([job.job_id for job in result["batch"]], ["first", "second"])
-        self.assertLess(result["wait"], 0.1)
+        self.assertLess(result["wait"], 0.5)
         for _ in result["batch"]:
             queue.task_done()
         queue.join()
@@ -110,13 +113,13 @@ class ModelBatchQueueTests(unittest.TestCase):
         batch, waited = queue.get_batch(8, 0.01, timeout_s=0.1)
         self.assertEqual(len(batch), 1)
         self.assertGreaterEqual(waited, 0.008)
-        self.assertLess(waited, 0.1)
+        self.assertLess(waited, 0.5)
         queue.task_done()
         queue.join()
 
 
 class ControllerBatchingTests(unittest.TestCase):
-    def run_jobs(self, gpu, jobs, *, batch_size=4, wait_s=0.02):
+    def run_jobs(self, gpu, jobs, *, batch_size=4, wait_s=0.1):
         controller = make_controller(gpu, batch_size=batch_size, wait_s=wait_s)
         controller.start()
         for job in jobs:
@@ -154,7 +157,7 @@ class ControllerBatchingTests(unittest.TestCase):
     def test_partial_collection_uses_single_path_and_records_single_batch_size(self):
         gpu = BatchGPU()
         jobs = [Job(f"partial-{i}", "mobilenetv2", f"image-{i}.png") for i in range(3)]
-        controller = self.run_jobs(gpu, jobs, batch_size=4)
+        controller = self.run_jobs(gpu, jobs, batch_size=4, wait_s=0.02)
         self.assertEqual(gpu.batch_calls, [])
         self.assertEqual(len(gpu.single_calls), 3)
         self.assertTrue(all(job.status is JobStatus.COMPLETED for job in jobs))

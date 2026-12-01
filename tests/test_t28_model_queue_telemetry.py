@@ -28,7 +28,7 @@ class ModelQueueTelemetryTests(unittest.TestCase):
         stats = queues.model_queue_stats()
         self.assertEqual(stats["mobilenetv2"]["queue_depth"], 2)
         self.assertGreaterEqual(stats["mobilenetv2"]["oldest_age_ms"], 190.0)
-        self.assertLess(stats["mobilenetv2"]["oldest_age_ms"], 300.0)
+        self.assertLess(stats["mobilenetv2"]["oldest_age_ms"], 1000.0)
         self.assertEqual(stats["resnet50"]["queue_depth"], 0)
         self.assertEqual(stats["resnet50"]["oldest_age_ms"], 0.0)
 

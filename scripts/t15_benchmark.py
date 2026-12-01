@@ -34,11 +34,13 @@ MODELS = ("mobilenetv2", "resnet50")
 LOAD_FRACTIONS = {"low": 0.20, "medium": 0.65, "high": 1.50}
 
 
-def checked_profile(path: Path) -> tuple[ServiceTimeProfile, dict, float]:
+def checked_profile(
+    path: Path, expected_cudnn_algo: str = CUDA_CUDNN_CONV_ALGO_SEARCH
+) -> tuple[ServiceTimeProfile, dict, float]:
     profile = ServiceTimeProfile.from_file(path)
     if profile.cuda_tf32 is not False:
         raise ValueError("T15 requires TF32 disabled")
-    if profile.cuda_cudnn_conv_algo_search != CUDA_CUDNN_CONV_ALGO_SEARCH:
+    if profile.cuda_cudnn_conv_algo_search != expected_cudnn_algo:
         raise ValueError("T11 cuDNN algorithm mismatch")
     installed = runtime_packages()
     if profile.packages is None or any(profile.packages.get(k) != v for k, v in installed.items()):
@@ -76,7 +78,8 @@ def order_for(seed: int, pattern: str, repeat: int) -> list[str]:
 
 
 def validate_trial(summary: dict, config: dict, manifest: WorkloadManifest,
-                   policy: str, pattern: str, repeat: int, path: Path) -> dict:
+                   policy: str, pattern: str, repeat: int, path: Path,
+                   expected_cudnn_algo: str = CUDA_CUDNN_CONV_ALGO_SEARCH) -> dict:
     jobs = summary.get("jobs", {})
     expected = len(manifest.items)
     if not (summary.get("status") == "passed"
@@ -91,7 +94,7 @@ def validate_trial(summary: dict, config: dict, manifest: WorkloadManifest,
     devices = ["cpu"] if policy == "cpu-only" else ["gpu"] if policy == "gpu-only" else ["cpu", "gpu"]
     if (config.get("prepared_devices") != devices
             or config.get("cuda_tf32") is not False
-            or config.get("cuda_cudnn_conv_algo_search") != CUDA_CUDNN_CONV_ALGO_SEARCH
+            or config.get("cuda_cudnn_conv_algo_search") != expected_cudnn_algo
             or config.get("packages") != runtime_packages()):
         raise ValueError("environment, precision, or device configuration mismatch")
     if summary.get("logger", {}).get("dropped_samples") != 0:
@@ -225,13 +228,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--monitor-interval", type=float, default=0.1)
     parser.add_argument("--trial-timeout", type=float, default=120)
     parser.add_argument("--no-gpu-telemetry", action="store_true")
+    parser.add_argument(
+        "--cudnn-conv-algo-search",
+        choices=("EXHAUSTIVE", "HEURISTIC", "DEFAULT"),
+        default=CUDA_CUDNN_CONV_ALGO_SEARCH,
+    )
+    parser.add_argument("--gpu-mem-limit-mb", type=int, default=None)
+    parser.add_argument(
+        "--cuda-arena-extend-strategy",
+        choices=("kNextPowerOfTwo", "kSameAsRequested"),
+        default=None,
+    )
     args = parser.parse_args(argv)
     if not (args.jobs >= 4 and args.jobs % 2 == 0 and 1 <= args.repeats <= 20
             and 0 <= args.seed < 2**64 - 4 and args.burst_size >= 1 and args.burst_gap > 0
-            and args.warmup >= 1 and args.monitor_interval > 0 and args.trial_timeout > 10):
+            and args.warmup >= 1 and args.monitor_interval > 0 and args.trial_timeout > 10
+            and (args.gpu_mem_limit_mb is None or args.gpu_mem_limit_mb >= 1)):
         parser.error("invalid benchmark parameters")
     original = args.profile.resolve(strict=True)
-    _, service_means, capacity = checked_profile(original)
+    _, service_means, capacity = checked_profile(
+        original, expected_cudnn_algo=args.cudnn_conv_algo_search
+    )
     root = args.output_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     run = root / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:8])
@@ -250,6 +267,9 @@ def main(argv: list[str] | None = None) -> int:
         "policies": list(POLICIES), "patterns": list(PATTERNS),
         "warmup": args.warmup, "monitor_interval_s": args.monitor_interval,
         "trial_timeout_s": args.trial_timeout, "gpu_telemetry": not args.no_gpu_telemetry,
+        "cuda_cudnn_conv_algo_search": args.cudnn_conv_algo_search,
+        "gpu_mem_limit_mb": args.gpu_mem_limit_mb,
+        "cuda_arena_extend_strategy": args.cuda_arena_extend_strategy,
     }
     plan_file = run / "plan.json"
     plan_file.write_text(json.dumps(plan, indent=2), encoding="utf-8")
@@ -277,7 +297,13 @@ def main(argv: list[str] | None = None) -> int:
                     "--monitor-interval", str(args.monitor_interval),
                     "--timeout", str(args.trial_timeout-5), "--shutdown-timeout",
                     str(args.trial_timeout-5), "--output-dir", str(trial),
+                    "--cudnn-conv-algo-search", args.cudnn_conv_algo_search,
                 ]
+                if policy != "cpu-only":
+                    if args.gpu_mem_limit_mb is not None:
+                        cmd += ["--gpu-mem-limit-mb", str(args.gpu_mem_limit_mb)]
+                    if args.cuda_arena_extend_strategy is not None:
+                        cmd += ["--cuda-arena-extend-strategy", args.cuda_arena_extend_strategy]
                 if policy == "resource-aware":
                     cmd += ["--service-profile", str(profile_copy)]
                 if args.no_gpu_telemetry:
@@ -297,7 +323,10 @@ def main(argv: list[str] | None = None) -> int:
                     result_path = summary_paths[0].parent
                     summary = json.loads(summary_paths[0].read_text())
                     config = json.loads((result_path/"config.json").read_text())
-                    row = validate_trial(summary, config, manifest, policy, pattern, repeat, result_path)
+                    row = validate_trial(
+                        summary, config, manifest, policy, pattern, repeat, result_path,
+                        expected_cudnn_algo=args.cudnn_conv_algo_search,
+                    )
                 except KeyboardInterrupt:
                     row["error"] = "interrupted"
                     interrupted = True

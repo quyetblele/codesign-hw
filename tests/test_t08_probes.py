@@ -286,6 +286,88 @@ class GPUProbeTest(unittest.TestCase):
         )
         api.nvmlShutdown.assert_not_called()
 
+    def test_tegra_fallback_is_cached_across_reads_and_start_is_idempotent(self):
+        load_path = Path("/sys/devices/gpu.0/load")
+        nvml = MagicMock()
+        nvml.nvmlInit.return_value = None
+        nvml.nvmlDeviceGetName.return_value = b"NVIDIA Tegra X1"
+        nvml.nvmlDeviceGetUUID.return_value = "GPU-tegra"
+        nvml.nvmlDeviceGetMemoryInfo.side_effect = type(
+            "NVMLError_NotSupported", (Exception,), {}
+        )()
+        nvml.nvmlDeviceGetUtilizationRates.side_effect = type(
+            "NVMLError_NotSupported", (Exception,), {}
+        )()
+        read_calls = 0
+
+        def fake_read_text(candidate, encoding=None):
+            nonlocal read_calls
+            read_calls += 1
+            return "510"
+
+        with patch.dict(sys.modules, {"pynvml": nvml}), patch(
+            "edge_scheduler.monitoring.gpu_probe.Path.exists",
+            lambda candidate: str(candidate) == str(load_path),
+        ), patch(
+            "edge_scheduler.monitoring.gpu_probe.Path.read_text",
+            fake_read_text,
+        ):
+            probe = GPUProbe()
+            probe.start()
+            first = probe.read()
+            second = probe.read()
+            self.assertEqual(probe.metadata["name"], "NVIDIA Tegra X1")
+            probe.close()
+
+            nvml.nvmlInit.side_effect = RuntimeError("NVML unavailable")
+            probe.start()
+            probe.start()
+            third = probe.read()
+            self.assertEqual(nvml.nvmlInit.call_count, 2)
+            probe.close()
+            probe.start()
+            self.assertEqual(nvml.nvmlInit.call_count, 3)
+            probe.close()
+
+        self.assertEqual(nvml.nvmlDeviceGetMemoryInfo.call_count, 1)
+        self.assertEqual(nvml.nvmlDeviceGetUtilizationRates.call_count, 1)
+        self.assertEqual(read_calls, 3)
+        for sample in (first, second, third):
+            self.assertEqual(sample.values["gpu_utilization_pct"], 51.0)
+            for key in ("gpu_memory_total_mb", "gpu_memory_used_mb", "gpu_memory_free_mb"):
+                self.assertIsNone(sample.values[key])
+                self.assertEqual(sample.errors[key], "tegra_unified_memory")
+
+    def test_partial_nvml_memory_not_supported_preserves_valid_nvml_utilization(self):
+        load_path = Path("/sys/devices/gpu.0/load")
+        nvml = MagicMock()
+        nvml.nvmlInit.return_value = None
+        nvml.nvmlDeviceGetName.return_value = b"NVIDIA Tegra X1"
+        nvml.nvmlDeviceGetMemoryInfo.side_effect = type(
+            "NVMLError_NotSupported", (Exception,), {}
+        )()
+        nvml.nvmlDeviceGetUtilizationRates.return_value = SimpleNamespace(gpu=42.0)
+
+        with patch.dict(sys.modules, {"pynvml": nvml}), patch(
+            "edge_scheduler.monitoring.gpu_probe.Path.exists",
+            lambda candidate: str(candidate) == str(load_path),
+        ):
+            probe = GPUProbe()
+            probe.start()
+            first = probe.read()
+            second = probe.read()
+            probe.close()
+
+        self.assertEqual(probe.metadata["name"], "NVIDIA Tegra X1")
+        self.assertEqual(nvml.nvmlDeviceGetMemoryInfo.call_count, 1)
+        self.assertEqual(nvml.nvmlDeviceGetUtilizationRates.call_count, 2)
+        for sample in (first, second):
+            self.assertEqual(sample.values["gpu_utilization_pct"], 42.0)
+            self.assertNotIn("gpu_utilization_pct", sample.errors)
+            for key in ("gpu_memory_total_mb", "gpu_memory_used_mb", "gpu_memory_free_mb"):
+                self.assertIsNone(sample.values[key])
+                self.assertEqual(sample.errors[key], "tegra_unified_memory")
+
     def test_disabled_does_not_initialize(self):
         probe = GPUProbe(api=self.api, enabled=False)
         probe.start()

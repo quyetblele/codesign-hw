@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from .inference.model_registry import MODEL_REGISTRY, PROJECT_ROOT
+from .inference.precision import CUDA_CUDNN_CONV_ALGO_SEARCH
 
 
 CLI_DESCRIPTION = "Run a finite batch through the controller, real ONNX backends and monitor."
@@ -126,6 +127,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="allow reduced-precision TF32 CUDA math; default is off for CPU/GPU comparison",
     )
+    parser.add_argument(
+        "--cudnn-conv-algo-search",
+        choices=("EXHAUSTIVE", "HEURISTIC", "DEFAULT"),
+        default=CUDA_CUDNN_CONV_ALGO_SEARCH,
+        help="cuDNN convolution algorithm search mode for CUDAExecutionProvider",
+    )
+    parser.add_argument(
+        "--gpu-mem-limit-mb",
+        type=_positive_integer,
+        default=None,
+        help="optional CUDAExecutionProvider memory limit per GPU session in decimal MB (1 MB = 1,000,000 bytes)",
+    )
+    parser.add_argument(
+        "--cuda-arena-extend-strategy",
+        choices=("kNextPowerOfTwo", "kSameAsRequested"),
+        default=None,
+        help="optional CUDAExecutionProvider arena extend strategy",
+    )
     parser.add_argument("--gpu-index", type=int, default=0, help="NVML device index")
     parser.add_argument("--gpu-uuid", help="explicit NVML UUID, overriding GPU index")
     parser.add_argument(
@@ -182,6 +201,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--batch-service-profile is only used by resource-aware scheduling")
     if args.gpu_preprocess_workers > 1 and args.gpu_batch_size == 1:
         parser.error("gpu-preprocess-workers > 1 requires gpu-batch-size > 1")
+    if args.scheduler == "cpu-only" and (
+        args.gpu_mem_limit_mb is not None or args.cuda_arena_extend_strategy is not None
+    ):
+        parser.error("CUDA memory options require a GPU-enabled scheduler")
     if os.environ.get("CUDA_VISIBLE_DEVICES") and not args.no_gpu_telemetry and not args.gpu_uuid:
         parser.error("set --gpu-uuid to map NVML to CUDA_VISIBLE_DEVICES, or disable GPU telemetry")
     args.root = args.root.resolve()

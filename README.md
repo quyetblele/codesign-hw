@@ -73,10 +73,10 @@ Formal metric definitions and benchmark rules are documented in [docs/SPEC.md](d
 
 ## Technology Stack & Compatibility
 
-- **Supported Python:** Python `>= 3.8` (`pyproject.toml`, Ruff `target-version = "py38"`).
+- **Supported Python:** Python `==3.8.0` (`pyproject.toml`, Ruff `target-version = "py38"`).
 - **Execution Providers:** ONNX Runtime `CPUExecutionProvider` and `CUDAExecutionProvider`.
 - **Historical Benchmark Hardware:** Initial T06 validation ran on Ubuntu/WSL2, Python 3.10.12, ONNX Runtime GPU 1.23.2, and NVIDIA GTX 1650 4 GB. Primary T18–T33 hardware benchmarks ran on NVIDIA GeForce RTX 5060 Laptop GPU (WSL2) with `onnxruntime-gpu 1.23.2` / CUDA 12.8 / cuDNN 9.10.2.21.
-- **Current Dependency Pins:** [`requirements.txt`](requirements.txt) pins the Python 3.8 x86_64 development/test stack (`onnxruntime-gpu==1.16.3`, `numpy==1.24.4`, `psutil==6.1.1`, `matplotlib==3.7.5`, `nvidia-ml-py==12.535.161`), and [`requirements-jetson.txt`](requirements-jetson.txt) pins dependencies for Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / `sm_53`, using Tegra sysfs GPU load telemetry instead of NVML).
+- **Current Dependency Pins:** [`requirements.txt`](requirements.txt) pins the Python 3.8.0 x86_64 development/test stack (`onnxruntime-gpu==1.16.3`, `numpy==1.24.4`, `psutil==6.1.1`, `matplotlib==3.7.5`, `nvidia-ml-py==12.535.161`), and [`requirements-jetson.txt`](requirements-jetson.txt) pins dependencies for Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / `sm_53`, Python `3.8.0`, ONNX Runtime GPU `1.10.0`, using Tegra sysfs GPU load telemetry instead of NVML).
 - **Recalibration Rule:** Never reuse a service-time profile calibrated on one GPU, precision mode, or runtime package stack on another environment without recalibrating.
 
 ## Project Scope
@@ -159,16 +159,16 @@ python3 -m venv .venv
 
 ### 3. Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell `sm_53`)
 
-Create an isolated CPython 3.8 virtual environment (never replace system Python):
+Create an isolated CPython 3.8.0 virtual environment (never replace system Python):
 
 ```bash
 python3.8 -m venv .venv
 .venv/bin/python -m pip install -r requirements-jetson.txt
-.venv/bin/python -m pip install --no-deps /path/to/verified_onnxruntime_gpu_cp38_aarch64.whl
+.venv/bin/python -m pip install --no-deps /path/to/onnxruntime_gpu-1.10.0-cp38-cp38-linux_aarch64.whl
 .venv/bin/python -m pip install --no-deps -e .
 ```
 
-See [`requirements-jetson.txt`](requirements-jetson.txt) for critical `sm_53` wheel verification warnings. Do not install `nvidia-*-cu12` or `nvidia-ml-py` on JetPack 4; `GPUProbe` automatically falls back to Tegra sysfs (`/sys/devices/gpu.0/load`) for GPU load.
+See [`requirements-jetson.txt`](requirements-jetson.txt) for Jetson Nano installation notes (`onnxruntime-gpu 1.10.0` on CPython `3.8.0`). Do not install `nvidia-*-cu12` or `nvidia-ml-py` on JetPack 4; `GPUProbe` automatically falls back to Tegra sysfs (`/sys/devices/gpu.0/load`) for GPU load.
 
 ### CUDA Precision & Calibration Contract
 

@@ -426,9 +426,33 @@ class BackendUnitTest(unittest.TestCase):
             {"warmup_runs": True},
             {"use_tf32": 1},
             {"cudnn_conv_algo_search": "UNKNOWN"},
+            {"gpu_mem_limit_mb": 0},
+            {"gpu_mem_limit_mb": True},
+            {"cuda_arena_extend_strategy": "invalid"},
         ):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 CPUBackend(**options)
+
+    def test_cuda_memory_options_are_gpu_only_and_forwarded_when_set(self):
+        for options in (
+            {"gpu_mem_limit_mb": 512},
+            {"cuda_arena_extend_strategy": "kSameAsRequested"},
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(
+                ValueError, "only supported for GPU"
+            ):
+                self.backend(CPUBackend, **options)
+
+        backend = self.backend(
+            GPUBackend,
+            gpu_mem_limit_mb=512,
+            cuda_arena_extend_strategy="kSameAsRequested",
+        )
+        backend.prepare()
+        requested = [call.kwargs["providers"][0][1] for call in self.factory.call_args_list]
+        for options in requested:
+            self.assertEqual(options["gpu_mem_limit"], 512_000_000)
+            self.assertEqual(options["arena_extend_strategy"], "kSameAsRequested")
 
     def test_trace_requires_cuda_compute_not_copy_or_provider_list(self):
         path = self.root / "trace.json"
