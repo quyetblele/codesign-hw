@@ -7,7 +7,6 @@ with infer. Importing edge_scheduler's contract package does not import ORT.
 from __future__ import annotations
 
 import inspect
-import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
@@ -19,12 +18,7 @@ from ..core.contract_validation import validate_backend_output
 from .model_registry import INPUT_SHAPE, MODEL_REGISTRY, OUTPUT_SHAPE, PROJECT_ROOT, repository_file
 from ..core.models import Device
 from .preprocess import preprocess_image
-from .precision import CUDA_CUDNN_CONV_ALGO_SEARCH, CUDA_TF32_DEFAULT
-
-
-def _ort_version_at_least(major: int, minor: int) -> bool:
-    match = re.match(r"^(\d+)\.(\d+)", str(getattr(ort, "__version__", "0.0")))
-    return bool(match and (int(match.group(1)), int(match.group(2))) >= (major, minor))
+from .precision import CUDA_CUDNN_CONV_ALGO_SEARCH
 
 
 def _supports_inference_session_kwarg(name: str) -> bool:
@@ -56,8 +50,6 @@ class OnnxBackend:
         intra_op_num_threads: int = 2,
         device_id: int = 0,
         profile_dir: str | Path | None = None,
-        preload_cuda: bool = True,
-        use_tf32: bool = CUDA_TF32_DEFAULT,
         cudnn_conv_algo_search: str = CUDA_CUDNN_CONV_ALGO_SEARCH,
         batch_warmup_size: int = 1,
         preprocess_workers: int = 1,
@@ -87,8 +79,6 @@ class OnnxBackend:
             raise ValueError(
                 "cuda_arena_extend_strategy must be kNextPowerOfTwo or kSameAsRequested"
             )
-        if type(use_tf32) is not bool:
-            raise ValueError("use_tf32 must be bool")
         if cudnn_conv_algo_search not in {"EXHAUSTIVE", "HEURISTIC", "DEFAULT"}:
             raise ValueError("cudnn_conv_algo_search must be EXHAUSTIVE, HEURISTIC or DEFAULT")
         self._device = device
@@ -97,10 +87,6 @@ class OnnxBackend:
         self.intra_op_num_threads = intra_op_num_threads
         self.device_id = device_id
         self.profile_dir = Path(profile_dir).resolve() if profile_dir is not None else None
-        self.preload_cuda = preload_cuda
-        self.use_tf32 = use_tf32
-        if device is Device.GPU and use_tf32 and not _ort_version_at_least(1, 18):
-            raise ValueError("use_tf32 requires ONNX Runtime >= 1.18")
         self.cudnn_conv_algo_search = cudnn_conv_algo_search
         self.batch_warmup_size = batch_warmup_size
         self.preprocess_workers = preprocess_workers
@@ -200,10 +186,6 @@ class OnnxBackend:
                 for model, spec in MODEL_REGISTRY.items()
                 if model in self.model_ids
             }
-            if self.device is Device.GPU and self.preload_cuda and hasattr(ort, "preload_dlls"):
-                # ORT >= 1.21 can preload CUDA/cuDNN from NVIDIA site packages.
-                # Older Jetson builds use the system CUDA loader instead.
-                ort.preload_dlls(cuda=True, cudnn=True, msvc=False)
             if self.profile_dir is not None:
                 self.profile_dir.mkdir(parents=True, exist_ok=True)
             generation = uuid4().hex[:12]
@@ -229,8 +211,6 @@ class OnnxBackend:
                         provider_options["gpu_mem_limit"] = self.gpu_mem_limit_mb * 1_000_000
                     if self.cuda_arena_extend_strategy is not None:
                         provider_options["arena_extend_strategy"] = self.cuda_arena_extend_strategy
-                    if _ort_version_at_least(1, 18):
-                        provider_options["use_tf32"] = int(self.use_tf32)
                     providers = [
                         (self._provider, provider_options),
                         "CPUExecutionProvider",  # ORT may place small shape nodes on CPU.

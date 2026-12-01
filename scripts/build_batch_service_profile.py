@@ -113,7 +113,6 @@ def main(argv: list[str] | None = None) -> int:
                     f"{run_dir}: wrong preprocessing worker count")
             require(config.get("gpu_batch_wait_ms") == args.wait_ms,
                     f"{run_dir}: wrong batch wait")
-            require(config.get("cuda_tf32") is False, f"{run_dir}: TF32 mode mismatch")
             require(config.get("cuda_cudnn_conv_algo_search") == "EXHAUSTIVE",
                     f"{run_dir}: cuDNN algorithm mode mismatch")
             require(config.get("packages"), f"{run_dir}: missing runtime package versions")
@@ -124,7 +123,6 @@ def main(argv: list[str] | None = None) -> int:
 
             packages = config.get("packages")
             current_precision = {
-                "cuda_tf32": config.get("cuda_tf32"),
                 "cuda_cudnn_conv_algo_search": config.get("cuda_cudnn_conv_algo_search"),
             }
             if package_versions is None:
@@ -135,9 +133,11 @@ def main(argv: list[str] | None = None) -> int:
                 require(current_precision == precision, f"{run_dir}: precision settings differ")
 
             resource_gpu = summary.get("resource_metadata", {}).get("gpu", {})
-            identity = {"name": resource_gpu.get("name"), "uuid": resource_gpu.get("uuid")}
-            require(identity["name"] and identity["uuid"],
-                    f"{run_dir}: missing GPU identity")
+            identity = {
+                "name": resource_gpu.get("name"),
+                "tegra_load_path": resource_gpu.get("tegra_load_path"),
+            }
+            require(identity["name"], f"{run_dir}: missing Tegra GPU identity")
             if gpu_identity is None:
                 gpu_identity = identity
             else:
@@ -226,7 +226,6 @@ def main(argv: list[str] | None = None) -> int:
         "gpu_batch_size": args.batch_size,
         "gpu_preprocess_workers": args.preprocess_workers,
         "calibration_batch_wait_ms": args.wait_ms,
-        "cuda_tf32": precision["cuda_tf32"],
         "cuda_cudnn_conv_algo_search": precision["cuda_cudnn_conv_algo_search"],
         "packages": package_versions,
         "timing_scope": (

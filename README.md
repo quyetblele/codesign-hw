@@ -73,11 +73,12 @@ Formal metric definitions and benchmark rules are documented in [docs/SPEC.md](d
 
 ## Technology Stack & Compatibility
 
+- **Target Platform:** NVIDIA Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell `sm_53` / aarch64).
 - **Supported Python:** Python `==3.8.0` (`pyproject.toml`, Ruff `target-version = "py38"`).
-- **Execution Providers:** ONNX Runtime `CPUExecutionProvider` and `CUDAExecutionProvider`.
-- **Historical Benchmark Hardware:** Initial T06 validation ran on Ubuntu/WSL2, Python 3.10.12, ONNX Runtime GPU 1.23.2, and NVIDIA GTX 1650 4 GB. Primary T18–T33 hardware benchmarks ran on NVIDIA GeForce RTX 5060 Laptop GPU (WSL2) with `onnxruntime-gpu 1.23.2` / CUDA 12.8 / cuDNN 9.10.2.21.
-- **Current Dependency Pins:** [`requirements.txt`](requirements.txt) pins the Python 3.8.0 x86_64 development/test stack (`onnxruntime-gpu==1.16.3`, `numpy==1.24.4`, `psutil==6.1.1`, `matplotlib==3.7.5`, `nvidia-ml-py==12.535.161`), and [`requirements-jetson.txt`](requirements-jetson.txt) pins dependencies for Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / `sm_53`, Python `3.8.0`, ONNX Runtime GPU `1.10.0`, using Tegra sysfs GPU load telemetry instead of NVML).
-- **Recalibration Rule:** Never reuse a service-time profile calibrated on one GPU, precision mode, or runtime package stack on another environment without recalibrating.
+- **Execution Providers:** ONNX Runtime GPU `1.10.0` (`CPUExecutionProvider` and `CUDAExecutionProvider`).
+- **GPU Telemetry:** Tegra sysfs (`/sys/devices/gpu.0/load` or `/sys/devices/platform/gpu.0/load`) for `gpu_utilization_pct`; unified memory VRAM metrics remain `None` with reason `tegra_unified_memory`.
+- **Current Dependency Pins:** [`requirements.txt`](requirements.txt) and [`pyproject.toml`](pyproject.toml) pin the Jetson Nano CPython `3.8.0` stack (`numpy==1.24.4`, `Pillow==10.4.0`, `psutil==6.1.1`, `matplotlib==3.7.5`, `protobuf==3.20.3`, `flatbuffers==2.0.7`, `sympy==1.13.3`, `packaging<25`), paired with the aarch64 `onnxruntime_gpu-1.10.0-cp38-cp38-linux_aarch64.whl` wheel installed via `--no-deps`.
+- **Recalibration Rule:** Never reuse a service-time profile calibrated on another GPU or runtime package stack without recalibrating on the target Jetson Nano.
 
 ## Project Scope
 
@@ -135,46 +136,29 @@ Repository-level folders:
 
 Import implementation via its package path (e.g., `from edge_scheduler.runtime.controller import Controller`); public exports such as `from edge_scheduler import Job, Device` remain supported.
 
-## Setup
+## Setup (Jetson Nano Only)
 
-### 1. Linux / WSL2 with NVIDIA GPU (x86_64)
+Target environment: **Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell `sm_53` / aarch64)** with **CPython `3.8.0`** and **ONNX Runtime GPU `1.10.0`**.
 
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m pip install -e ".[dev]"
-nvidia-smi
-.venv/bin/python -m pip check
-```
-
-> **Important:** Install only **one** ONNX Runtime distribution per virtual environment (`onnxruntime` **or** `onnxruntime-gpu`, never both). You may also use `pip install -e ".[gpu,dev]"` instead of `-r requirements.txt`.
-
-### 2. CPU-Only Environment
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -e ".[cpu,dev]"
-```
-
-### 3. Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell `sm_53`)
-
-Create an isolated CPython 3.8.0 virtual environment (never replace system Python):
+Create an isolated CPython `3.8.0` virtual environment (never replace system Python):
 
 ```bash
 python3.8 -m venv .venv
-.venv/bin/python -m pip install -r requirements-jetson.txt
+.venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m pip install --no-deps /path/to/onnxruntime_gpu-1.10.0-cp38-cp38-linux_aarch64.whl
 .venv/bin/python -m pip install --no-deps -e .
+.venv/bin/python -m pip check
 ```
 
-See [`requirements-jetson.txt`](requirements-jetson.txt) for Jetson Nano installation notes (`onnxruntime-gpu 1.10.0` on CPython `3.8.0`). Do not install `nvidia-*-cu12` or `nvidia-ml-py` on JetPack 4; `GPUProbe` automatically falls back to Tegra sysfs (`/sys/devices/gpu.0/load`) for GPU load.
+> **Important:**
+> - Install only the Jetson Nano aarch64 `onnxruntime_gpu-1.10.0-cp38-cp38-linux_aarch64.whl` wheel with `--no-deps` so the pinned `numpy==1.24.4` is preserved.
+> - Do **not** install generic PyPI `onnxruntime`/`onnxruntime-gpu`, `nvidia-*-cu12`, or `nvidia-ml-py` on JetPack 4.
+> - `GPUProbe` reads GPU utilization (`gpu_utilization_pct`) directly from Tegra sysfs (`/sys/devices/gpu.0/load` or `/sys/devices/platform/gpu.0/load`) and marks unified memory VRAM fields as `tegra_unified_memory`.
 
 ### CUDA Precision & Calibration Contract
 
-- Default CUDA settings: `use_tf32=False` and `cudnn_conv_algo_search="EXHAUSTIVE"` (`src/edge_scheduler/inference/precision.py`). CPU/GPU parity tolerance is `rtol=1e-4, atol=1e-4` and must not be relaxed.
-- `--cuda-tf32` is an explicit separate performance mode; never mix TF32-on and TF32-off measurements.
-- `config.json` and T11 `profile.json` persist `cuda_tf32`, cuDNN algorithm search, and all runtime package versions. `ResourceAwareScheduler` rejects legacy, traced (`--verify-cuda`), or mismatched profiles.
+- Default CUDA setting: `cudnn_conv_algo_search="EXHAUSTIVE"` (`src/edge_scheduler/inference/precision.py`). CPU/GPU parity tolerance is `rtol=1e-4, atol=1e-4` and must not be relaxed. TF32 is unsupported on Maxwell `sm_53` / ORT `1.10.0` and TF32-enabled profiles are rejected.
+- `config.json` and T11 `profile.json` persist `cuda_cudnn_conv_algo_search` and all Jetson Nano runtime package versions. `ResourceAwareScheduler` rejects legacy, traced (`--verify-cuda`), TF32-enabled, or mismatched profiles.
 - Confirm actual CUDA compute via ORT traces (`--profile` / `--verify-cuda`), not merely from the provider list.
 
 ## Running
@@ -204,7 +188,7 @@ PYTHONPATH=src .venv/bin/python -m edge_scheduler.main --help
 
 Key runtime behaviors:
 - `Controller` prepares only the devices required by the chosen scheduler (`cpu-only` does not load GPU models; `gpu-only` does not load CPU models).
-- `--no-gpu-telemetry` disables NVML/Tegra sysfs probing without disabling GPU inference. If `CUDA_VISIBLE_DEVICES` is set, pass `--gpu-uuid` or `--no-gpu-telemetry`.
+- `--no-gpu-telemetry` disables Tegra sysfs probing without disabling GPU inference. `--require-gpu-metrics` verifies that `gpu_utilization_pct` is available from Tegra sysfs.
 - Each run writes to a unique UTC directory `logs/pipeline/YYYYMMDDTHHMMSSZ_<uuid8>/` containing `config.json`, `events.jsonl`, `jobs.csv`, `resources.csv`, `summary.json`, and optional `profiles/`.
 - `MetricsCollector` streams events asynchronously with bounded backpressure (250 ms) and `fsync` barriers on flush/close.
 - Memory fields (`*_mb`) in schema v2 use **decimal MB** (`1 MB = 1,000,000 bytes`); `reporting.py` preserves original MiB units for historical schema v1 runs.

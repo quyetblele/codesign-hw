@@ -98,8 +98,6 @@ def checked_profiles(singleton_path: Path, batch_path: Path):
     singleton = ServiceTimeProfile.from_file(singleton_path)
     batch = BatchServiceTimeProfile.from_file(batch_path)
     installed = runtime_packages()
-    if singleton.cuda_tf32 is not False or batch.cuda_tf32 is not False:
-        raise ValueError("T30 requires TF32 disabled in both profiles")
     if (singleton.cuda_cudnn_conv_algo_search != CUDA_CUDNN_CONV_ALGO_SEARCH
             or batch.cuda_cudnn_conv_algo_search != CUDA_CUDNN_CONV_ALGO_SEARCH):
         raise ValueError("T30 cuDNN algorithm mismatch")
@@ -233,8 +231,6 @@ def validate_trial(summary: dict, run_config: dict, manifest: WorkloadManifest,
         "adaptive_wait", False
     ):
         raise ValueError("adaptive GPU batch-wait mode mismatch")
-    if run_config.get("cuda_tf32") is not False:
-        raise ValueError("TF32 must remain disabled")
     if run_config.get("cuda_cudnn_conv_algo_search") != CUDA_CUDNN_CONV_ALGO_SEARCH:
         raise ValueError("cuDNN algorithm mismatch")
     if run_config.get("packages") != installed:

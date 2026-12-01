@@ -86,11 +86,11 @@ class ProfilingTest(unittest.TestCase):
     def test_trial_monitor_constructor_failure_closes_logger_thread(self):
         config = {
             "model_id": "mobilenetv2", "device": "cpu", "repeat": 1,
-            "interval": 0.01, "no_gpu_telemetry": True, "gpu_index": 0,
-            "gpu_uuid": None, "root": str(self.directory), "warmup": 1,
+            "interval": 0.01, "no_gpu_telemetry": True,
+            "root": str(self.directory), "warmup": 1,
             "threads": 1, "device_id": 0, "verify_cuda": False,
             "input": "inputs/test.jpg", "require_gpu_metrics": False,
-            "cuda_tf32": False, "cuda_cudnn_conv_algo_search": "EXHAUSTIVE",
+            "cuda_cudnn_conv_algo_search": "EXHAUSTIVE",
         }
         with patch("edge_scheduler.monitoring.resource_monitor.ResourceMonitor",
                    side_effect=RuntimeError("monitor construction failed")):
@@ -101,6 +101,32 @@ class ProfilingTest(unittest.TestCase):
         self.assertFalse(trial["logger"]["running"])
         self.assertFalse(any(thread.name == "resource-csv-writer"
                              for thread in threading.enumerate()))
+
+    def test_trial_require_gpu_metrics_checks_tegra_utilization(self):
+        from edge_scheduler.monitoring.gpu_probe import GPUProbe
+
+        missing_config = {
+            "model_id": "mobilenetv2", "device": "gpu", "repeat": 1,
+            "interval": 0.01, "no_gpu_telemetry": False,
+            "root": str(self.directory), "warmup": 1,
+            "threads": 1, "device_id": 0, "verify_cuda": False,
+            "input": "inputs/test.jpg", "require_gpu_metrics": True,
+            "cuda_cudnn_conv_algo_search": "EXHAUSTIVE",
+        }
+        trial_dir = self.directory / "gpu_require_fail"
+        trial_dir.mkdir()
+        with patch(
+            "edge_scheduler.monitoring.gpu_probe.GPUProbe",
+            side_effect=lambda **kwargs: GPUProbe(
+                load_paths=(self.directory / "missing_tegra_load",), **kwargs
+            ),
+        ):
+            code = profiling.run_trial(missing_config, trial_dir)
+        self.assertEqual(code, 1)
+        trial = json.loads((trial_dir / "trial.json").read_text())
+        self.assertTrue(
+            any("Tegra GPU utilization telemetry required" in err for err in trial["errors"])
+        )
 
     def test_bad_input_is_failed_and_not_loadable_for_calibration(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):

@@ -1,10 +1,9 @@
-"""Precision metadata must agree across T11 calibration and T13 scheduling."""
+"""Calibration metadata must agree across T11 profiling and T13 scheduling on Jetson Nano."""
 
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 from edge_scheduler.artifacts import runtime_packages
 from edge_scheduler.core.models import Device
@@ -12,7 +11,7 @@ from edge_scheduler.main import build_pipeline, parse_args
 from edge_scheduler.runtime.schedulers import ServiceTimeProfile
 
 
-def fixture(path, tf32):
+def fixture(path, *, include_metadata=True, cuda_tf32=None):
     data = {
         "run_type": "profiling",
         "status": "passed",
@@ -28,10 +27,11 @@ def fixture(path, tf32):
             for device in (Device.CPU, Device.GPU)
         ],
     }
-    if tf32 is not None:
-        data["cuda_tf32"] = tf32
+    if include_metadata:
         data["cuda_cudnn_conv_algo_search"] = "EXHAUSTIVE"
         data["packages"] = runtime_packages()
+    if cuda_tf32 is not None:
+        data["cuda_tf32"] = cuda_tf32
     path.write_text(json.dumps(data))
     return path
 
@@ -70,25 +70,25 @@ class PrecisionContractTest(unittest.TestCase):
                         pass
 
     def test_missing_precision_metadata_requires_new_profile(self):
-        profile = fixture(self.root / "old.json", None)
-        self.assertIsNone(ServiceTimeProfile.from_file(profile).cuda_tf32)
+        profile = fixture(self.root / "old.json", include_metadata=False)
+        self.assertIsNone(ServiceTimeProfile.from_file(profile).cuda_cudnn_conv_algo_search)
         args = self.arguments(profile)
         self._assert_build_rejected(args, "legacy T11 profile")
 
-    def test_profile_precision_mismatch_is_rejected(self):
-        profile = fixture(self.root / "tf32.json", True)
+    def test_tf32_enabled_profile_is_rejected_on_jetson(self):
+        profile = fixture(self.root / "tf32.json", cuda_tf32=True)
         args = self.arguments(profile)
-        self._assert_build_rejected(args, "does not match")
+        self._assert_build_rejected(args, "TF32 profiles are unsupported on Jetson Nano")
 
     def test_cudnn_algorithm_mismatch_is_rejected(self):
-        profile = fixture(self.root / "algo.json", False)
+        profile = fixture(self.root / "algo.json")
         data = json.loads(profile.read_text())
         data["cuda_cudnn_conv_algo_search"] = "DEFAULT"
         profile.write_text(json.dumps(data))
         self._assert_build_rejected(self.arguments(profile), "cuDNN algorithm search")
 
     def test_cudnn_algorithm_matching_nondefault_is_accepted(self):
-        profile = fixture(self.root / "algo-heuristic.json", False)
+        profile = fixture(self.root / "algo-heuristic.json")
         data = json.loads(profile.read_text())
         data["cuda_cudnn_conv_algo_search"] = "HEURISTIC"
         profile.write_text(json.dumps(data))
@@ -105,37 +105,19 @@ class PrecisionContractTest(unittest.TestCase):
             pipeline.logger.close()
 
     def test_runtime_package_mismatch_is_rejected(self):
-        profile = fixture(self.root / "packages.json", False)
+        profile = fixture(self.root / "packages.json")
         data = json.loads(profile.read_text())
-        current = data["packages"].get("nvidia-cudnn-cu12")
-        data["packages"]["nvidia-cudnn-cu12"] = (
-            "0.0.0-mismatch" if current != "0.0.0-mismatch" else "0.0.1-mismatch"
+        current = data["packages"].get("onnxruntime-gpu")
+        data["packages"]["onnxruntime-gpu"] = (
+            "1.10.0-mismatch" if current != "1.10.0-mismatch" else "1.10.1-mismatch"
         )
         profile.write_text(json.dumps(data))
         self._assert_build_rejected(self.arguments(profile), "runtime package versions")
 
-    def test_malformed_precision_metadata_is_rejected(self):
-        profile = fixture(self.root / "bad.json", "false")
+    def test_malformed_tf32_metadata_is_rejected(self):
+        profile = fixture(self.root / "bad.json", cuda_tf32="false")
         with self.assertRaisesRegex(ValueError, "invalid cuda_tf32"):
             ServiceTimeProfile.from_file(profile)
-
-    def test_precision_matching_profile_is_accepted(self):
-        profile = fixture(self.root / "tf32.json", True)
-        args = self.arguments(profile, "--cuda-tf32")
-        with patch("edge_scheduler.inference.onnx_backend.ort.__version__", "1.18.0"):
-            pipeline = build_pipeline(args, self.root)
-            try:
-                self.assertTrue(pipeline.controller.scheduler.profile.cuda_tf32)
-                self.assertTrue(all(b.backend.use_tf32 for b in pipeline.backends.values()))
-            finally:
-                pipeline.collector.close()
-                pipeline.logger.close()
-
-    def test_tf32_is_rejected_by_legacy_ort_runtime(self):
-        profile = fixture(self.root / "tf32-legacy.json", True)
-        args = self.arguments(profile, "--cuda-tf32")
-        with patch("edge_scheduler.inference.onnx_backend.ort.__version__", "1.16.3"):
-            self._assert_build_rejected(args, "use_tf32 requires ONNX Runtime >= 1.18")
 
 
 if __name__ == "__main__":

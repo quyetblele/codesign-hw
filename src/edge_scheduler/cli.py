@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
 from pathlib import Path
 
 from .inference.model_registry import MODEL_REGISTRY, PROJECT_ROOT
@@ -97,7 +96,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--gpu-workers",
         type=_positive_integer,
         default=1,
-        help="independent GPU backend/session workers; resource-aware requires 1",
+        help="independent GPU backend/session workers",
     )
     parser.add_argument(
         "--gpu-batch-size",
@@ -123,11 +122,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="CPU preprocessing threads per GPU worker for batch inference",
     )
     parser.add_argument(
-        "--cuda-tf32",
-        action="store_true",
-        help="allow reduced-precision TF32 CUDA math; default is off for CPU/GPU comparison",
-    )
-    parser.add_argument(
         "--cudnn-conv-algo-search",
         choices=("EXHAUSTIVE", "HEURISTIC", "DEFAULT"),
         default=CUDA_CUDNN_CONV_ALGO_SEARCH,
@@ -145,17 +139,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="optional CUDAExecutionProvider arena extend strategy",
     )
-    parser.add_argument("--gpu-index", type=int, default=0, help="NVML device index")
-    parser.add_argument("--gpu-uuid", help="explicit NVML UUID, overriding GPU index")
     parser.add_argument(
         "--no-gpu-telemetry",
         action="store_true",
-        help="disable GPU telemetry (NVML and Tegra sysfs); GPU inference remains enabled",
+        help="disable Tegra sysfs GPU telemetry; GPU inference remains enabled",
     )
     parser.add_argument(
         "--require-gpu-metrics",
         action="store_true",
-        help="require VRAM telemetry; utilization remains optional",
+        help="require Tegra sysfs GPU utilization telemetry (gpu_utilization_pct)",
     )
     parser.add_argument(
         "--profile",
@@ -175,8 +167,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--live", action="store_true", help="show T10 metrics; plain log lines when redirected"
     )
     args = parser.parse_args(argv)
-    if args.device_id < 0 or args.gpu_index < 0:
-        parser.error("device-id and gpu-index must be >= 0")
+    if args.device_id < 0:
+        parser.error("device-id must be >= 0")
     if not args.input.strip() or Path(args.input).is_absolute():
         parser.error("input must be a non-empty project-relative path")
     if args.no_gpu_telemetry and args.require_gpu_metrics:
@@ -205,8 +197,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.gpu_mem_limit_mb is not None or args.cuda_arena_extend_strategy is not None
     ):
         parser.error("CUDA memory options require a GPU-enabled scheduler")
-    if os.environ.get("CUDA_VISIBLE_DEVICES") and not args.no_gpu_telemetry and not args.gpu_uuid:
-        parser.error("set --gpu-uuid to map NVML to CUDA_VISIBLE_DEVICES, or disable GPU telemetry")
     args.root = args.root.resolve()
     args.output_dir = args.output_dir.resolve()
     if args.scheduler == "resource-aware" and args.service_profile is None:

@@ -66,7 +66,7 @@ def summarize_csv(path: Path) -> dict:
 
 def monitored(args, directory, registry, phase, callback):
     logger = ResourceCSVLogger(directory / "resources.csv")
-    gpu = GPUProbe(device_index=args.gpu_index, device_uuid=args.gpu_uuid, enabled=not args.no_gpu)
+    gpu = GPUProbe(enabled=not args.no_gpu)
     monitor = ResourceMonitor(interval_s=args.interval, max_age_s=args.max_age,
                               gpu_probe=gpu, worker_state_provider=registry.snapshot,
                               phase_provider=phase.get, sink=logger)
@@ -97,8 +97,10 @@ def monitored(args, directory, registry, phase, callback):
     for metric in ("cpu_load_pct", "ram_free_mb", "process_rss_mb"):
         if not summary["metrics"][metric]["valid_samples"]:
             raise RuntimeError(f"no valid {metric} samples")
-    if args.require_gpu_metrics and not summary["metrics"]["gpu_memory_total_mb"]["valid_samples"]:
-        raise RuntimeError("GPU memory telemetry required but unavailable; see monitor_summary.json")
+    if args.require_gpu_metrics and not summary["metrics"]["gpu_utilization_pct"]["valid_samples"]:
+        raise RuntimeError(
+            "Tegra GPU utilization telemetry required but unavailable; see monitor_summary.json"
+        )
     return result, summary
 
 
@@ -139,23 +141,19 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--device-id", type=int, default=0, help="CUDA backend ordinal")
-    parser.add_argument("--gpu-index", type=int, default=0, help="NVML device index")
-    parser.add_argument("--gpu-uuid", help="explicit NVML GPU UUID, overrides NVML index")
-    parser.add_argument("--no-gpu", action="store_true", help="disable GPU telemetry only")
-    parser.add_argument("--require-gpu-metrics", action="store_true", help="require VRAM; utilization may be unavailable")
+    parser.add_argument("--no-gpu", action="store_true", help="disable Tegra sysfs GPU telemetry only")
+    parser.add_argument("--require-gpu-metrics", action="store_true", help="require Tegra sysfs GPU utilization telemetry")
     parser.add_argument("--overhead-repeats", type=int, default=0, help="paired, alternating monitored/baseline passes")
     parser.add_argument("--input", default="inputs/test.jpg")
     parser.add_argument("--root", type=Path, default=PROJECT_ROOT)
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "logs" / "t08")
     args = parser.parse_args()
-    if min(args.runs, args.warmup, args.threads) < 1 or min(args.device_id, args.gpu_index, args.overhead_repeats) < 0:
-        parser.error("runs/warmup/threads must be >= 1; device indexes/repeats must be >= 0")
+    if min(args.runs, args.warmup, args.threads) < 1 or min(args.device_id, args.overhead_repeats) < 0:
+        parser.error("runs/warmup/threads must be >= 1; device-id/repeats must be >= 0")
     if args.no_gpu and args.require_gpu_metrics:
         parser.error("--no-gpu conflicts with --require-gpu-metrics")
     if args.overhead_repeats and args.workload == "none":
         parser.error("overhead measurement needs a workload")
-    if args.workload in ("gpu", "both") and os.environ.get("CUDA_VISIBLE_DEVICES") and not args.gpu_uuid and not args.no_gpu:
-        parser.error("set --gpu-uuid to map telemetry explicitly when CUDA_VISIBLE_DEVICES is set")
     directory = args.output_dir.resolve() / (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:8])
     directory.mkdir(parents=True, exist_ok=False)

@@ -96,7 +96,6 @@ def build_pipeline(args, directory: Path, *, model_ids: tuple[str, ...] | None =
     options = {"root": args.root, "warmup_runs": args.warmup,
                "intra_op_num_threads": args.threads, "device_id": args.device_id,
                "profile_dir": directory / "profiles" if args.profile else None,
-               "use_tf32": args.cuda_tf32,
                "cudnn_conv_algo_search": cudnn_algo,
                "model_ids": effective_models}
     gpu_options = {
@@ -118,12 +117,9 @@ def build_pipeline(args, directory: Path, *, model_ids: tuple[str, ...] | None =
                 "round-robin": RoundRobinScheduler}
     if args.scheduler == "resource-aware":
         service_profile = ServiceTimeProfile.from_file(args.service_profile)
-        if (service_profile.cuda_tf32 is None
-                or service_profile.cuda_cudnn_conv_algo_search is None
+        if (service_profile.cuda_cudnn_conv_algo_search is None
                 or service_profile.packages is None):
             raise ValueError("legacy T11 profile lacks precision/runtime metadata; recalibrate with the current profiling CLI")
-        if service_profile.cuda_tf32 != args.cuda_tf32:
-            raise ValueError("T11 cuda_tf32 does not match pipeline --cuda-tf32; recalibrate or match the mode")
         if service_profile.cuda_cudnn_conv_algo_search != cudnn_algo:
             raise ValueError("T11 cuDNN algorithm search does not match the pipeline; recalibrate")
         current_packages = runtime_packages()
@@ -135,8 +131,6 @@ def build_pipeline(args, directory: Path, *, model_ids: tuple[str, ...] | None =
         batch_profile = None
         if args.gpu_batch_size > 1:
             batch_profile = BatchServiceTimeProfile.from_file(args.batch_service_profile)
-            if batch_profile.cuda_tf32 != args.cuda_tf32:
-                raise ValueError("batch profile cuda_tf32 does not match pipeline; recalibrate")
             if batch_profile.cuda_cudnn_conv_algo_search != cudnn_algo:
                 raise ValueError("batch profile cuDNN algorithm search does not match pipeline; recalibrate")
             if batch_profile.packages != current_packages:
@@ -162,24 +156,14 @@ def build_pipeline(args, directory: Path, *, model_ids: tuple[str, ...] | None =
     logger = collector = gpu_probe = monitor = None
     try:
         logger = ResourceCSVLogger(directory / "resources.csv")
-        gpu_probe = GPUProbe(
-            device_index=args.gpu_index,
-            device_uuid=args.gpu_uuid,
-            enabled=not args.no_gpu_telemetry,
-        )
+        gpu_probe = GPUProbe(enabled=not args.no_gpu_telemetry)
         if args.scheduler == "resource-aware" and args.gpu_batch_size > 1:
             gpu_probe.start()
             expected_hardware = batch_profile.hardware or {}
-            expected_uuid = expected_hardware.get("uuid")
-            actual_uuid = gpu_probe.metadata.get("uuid")
             expected_name = expected_hardware.get("name")
             actual_name = gpu_probe.metadata.get("name")
-            if expected_uuid and actual_uuid and expected_uuid != actual_uuid:
-                raise ValueError("batch profile GPU UUID does not match the selected GPU")
             if expected_name and actual_name and expected_name != actual_name:
                 raise ValueError("batch profile GPU model does not match the selected GPU")
-            if expected_uuid and not actual_uuid:
-                raise ValueError("cannot verify batch profile GPU identity; enable GPU telemetry")
         collector = MetricsCollector(directory)
         controller = Controller(
             scheduler, backends, collector=collector, worker_backends=backend_pools,
@@ -321,8 +305,8 @@ def run_pipeline(args, directory: Path) -> dict:
         }
         if args.require_gpu_metrics:
             sample = pipeline.monitor.read_sample()
-            if sample.values["gpu_memory_total_mb"] is None:
-                raise RuntimeError(f"VRAM telemetry required: {sample.errors}")
+            if sample.values["gpu_utilization_pct"] is None:
+                raise RuntimeError(f"Tegra GPU utilization telemetry required: {sample.errors}")
         pipeline.phase.set("workload")
         def pump():
             if pipeline.collector.stats["error"]:

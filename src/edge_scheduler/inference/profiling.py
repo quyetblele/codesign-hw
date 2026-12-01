@@ -133,8 +133,6 @@ def run_trial(config: dict, directory: Path) -> int:
         logger = ResourceCSVLogger(directory / "resources.csv")
         gpu_probe = GPUProbe(
             enabled=device == "gpu" and not config["no_gpu_telemetry"],
-            device_index=config["gpu_index"],
-            device_uuid=config["gpu_uuid"],
         )
         monitor = ResourceMonitor(
             interval_s=config["interval"],
@@ -152,9 +150,11 @@ def run_trial(config: dict, directory: Path) -> int:
         if (
             config["require_gpu_metrics"]
             and device == "gpu"
-            and baseline.values["gpu_memory_used_mb"] is None
+            and baseline.values["gpu_utilization_pct"] is None
         ):
-            raise RuntimeError(f"GPU memory required: {dict(baseline.errors)}")
+            raise RuntimeError(
+                f"Tegra GPU utilization telemetry required: {dict(baseline.errors)}"
+            )
         backend_type = CPUBackend if device == "cpu" else GPUBackend
         backend_kwargs = {
             "root": config["root"],
@@ -162,7 +162,6 @@ def run_trial(config: dict, directory: Path) -> int:
             "warmup_runs": config["warmup"],
             "intra_op_num_threads": config["threads"],
             "device_id": config["device_id"],
-            "use_tf32": config["cuda_tf32"],
             "cudnn_conv_algo_search": config["cuda_cudnn_conv_algo_search"],
             "profile_dir": directory / "traces" if config["verify_cuda"] else None,
         }
@@ -413,7 +412,6 @@ def aggregate(directory: Path, config: dict, status: str, errors: list[str]) -> 
         "timing_scope": config["timing_scope"],
         "memory_scope": config["memory_scope"],
         "trace_enabled": config["verify_cuda"],
-        "cuda_tf32": config["cuda_tf32"],
         "cuda_cudnn_conv_algo_search": config["cuda_cudnn_conv_algo_search"],
         "packages": config["packages"],
         "artifacts": config.get("artifacts", {}),
@@ -441,9 +439,6 @@ def main(argv=None):
     parser.add_argument("--trial-timeout", type=positive_seconds, default=300)
     parser.add_argument("--device-id", type=int, default=0)
     parser.add_argument(
-        "--cuda-tf32", action="store_true", help="allow TF32 math for GPU profiling; default is off"
-    )
-    parser.add_argument(
         "--cudnn-conv-algo-search",
         choices=("EXHAUSTIVE", "HEURISTIC", "DEFAULT"),
         default=CUDA_CUDNN_CONV_ALGO_SEARCH,
@@ -461,14 +456,16 @@ def main(argv=None):
         default=None,
         help="optional CUDAExecutionProvider arena extend strategy",
     )
-    parser.add_argument("--gpu-index", type=int, default=0)
-    parser.add_argument("--gpu-uuid")
     parser.add_argument(
         "--no-gpu-telemetry",
         action="store_true",
-        help="disable GPU telemetry (NVML and Tegra sysfs)",
+        help="disable Tegra sysfs GPU telemetry",
     )
-    parser.add_argument("--require-gpu-metrics", action="store_true")
+    parser.add_argument(
+        "--require-gpu-metrics",
+        action="store_true",
+        help="require Tegra sysfs GPU utilization telemetry (gpu_utilization_pct)",
+    )
     parser.add_argument(
         "--verify-cuda", action="store_true", help="enable ORT traces; adds timing overhead"
     )
@@ -479,8 +476,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.worker_config:
         return run_trial(json.loads(args.worker_config.read_text()), args.worker_config.parent)
-    if args.device_id < 0 or args.gpu_index < 0:
-        parser.error("device-id and gpu-index must be >= 0")
+    if args.device_id < 0:
+        parser.error("device-id must be >= 0")
     if len(set(args.models)) != len(args.models):
         parser.error("models must be distinct")
     if Path(args.input).is_absolute() or not args.input.strip():
@@ -491,13 +488,6 @@ def main(argv=None):
         args.gpu_mem_limit_mb is not None or args.cuda_arena_extend_strategy is not None
     ):
         parser.error("CUDA memory options require GPU profiling")
-    if (
-        args.device != "cpu"
-        and os.environ.get("CUDA_VISIBLE_DEVICES")
-        and not args.gpu_uuid
-        and not args.no_gpu_telemetry
-    ):
-        parser.error("set --gpu-uuid to map CUDA_VISIBLE_DEVICES, or disable GPU telemetry")
     config = {
         key: str(value.resolve()) if isinstance(value, Path) else value
         for key, value in vars(args).items()

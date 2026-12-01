@@ -28,52 +28,26 @@ make -C /home/yoo/HDH help
 
 ---
 
-## 2. Environment Setup
+## 2. Environment Setup (Jetson Nano Only)
 
-The codebase is locked to **Python `==3.8.0`** (supporting x86_64 Linux/WSL2 dev/laptop environments and Jetson Nano with ONNX Runtime GPU `1.10.0` + Tegra sysfs telemetry).
+The codebase targets **NVIDIA Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell `sm_53` / aarch64)** with **Python `==3.8.0`** and **ONNX Runtime GPU `1.10.0`**.
 
-> **Important:** Install only **one** ONNX Runtime distribution per virtual environment (`onnxruntime` **or** `onnxruntime-gpu`, never both).
-
-### 2.1 Linux / WSL2 with NVIDIA GPU (x86_64)
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m pip install -e ".[dev]"
-```
-
-Verify GPU access and dependency consistency:
-
-```bash
-nvidia-smi
-.venv/bin/python -m pip check
-```
-
-### 2.2 CPU-Only Machine (No CUDA)
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -e ".[cpu,dev]"
-```
-
-CPU-only mode supports `make run POLICY=cpu-only`, `make profile DEVICE=cpu`, `make report`, and the full CPU-safe unit test suite (`make test`).
-
-### 2.3 Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / `sm_53`)
-
-Create an isolated CPython 3.8.0 virtual environment (never replace system Python):
+Create an isolated CPython `3.8.0` virtual environment (never replace system Python):
 
 ```bash
 python3.8 -m venv .venv
-.venv/bin/python -m pip install -r requirements-jetson.txt
+.venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m pip install --no-deps /path/to/onnxruntime_gpu-1.10.0-cp38-cp38-linux_aarch64.whl
 .venv/bin/python -m pip install --no-deps -e .
+.venv/bin/python -m pip check
 ```
 
-- Do **not** install `nvidia-ml-py` or `nvidia-*-cu12` wheels on JetPack 4. `GPUProbe` automatically falls back to Tegra sysfs (`/sys/devices/gpu.0/load` or `/sys/devices/platform/gpu.0/load`) for GPU utilization and marks discrete VRAM metrics as `tegra_unified_memory` (never fabricated as `0`).
+- Do **not** install `nvidia-ml-py`, `nvidia-*-cu12`, or generic PyPI `onnxruntime`/`onnxruntime-gpu` wheels on JetPack 4.
+- `GPUProbe` reads GPU utilization (`gpu_utilization_pct`) directly from Tegra sysfs (`/sys/devices/gpu.0/load` or `/sys/devices/platform/gpu.0/load`) and reports unified-memory VRAM fields as `None` with reason `tegra_unified_memory` (never fabricated as `0`).
+- Passing `--require-gpu-metrics` verifies that `gpu_utilization_pct` is available from Tegra sysfs.
 - Install the Jetson Nano `onnxruntime-gpu 1.10.0` (`cp38` aarch64) wheel with `--no-deps` to preserve the pinned `numpy==1.24.4`.
 
-### 2.4 Model & Sample Assets
+### 2.1 Model & Sample Assets
 
 By default, the application resolves the project root containing `models/` (`mobilenetv2-12.onnx`, `resnet50-v1-12.onnx`) and `inputs/` (`test.jpg`). When installed as a wheel outside the source tree, pass `--root /path/to/assets` or set `EDGE_SCHEDULER_ROOT`.
 

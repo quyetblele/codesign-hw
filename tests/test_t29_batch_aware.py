@@ -15,7 +15,7 @@ from edge_scheduler.runtime.schedulers import (
 )
 
 
-PACKAGES = {"numpy": "2.2.6", "onnxruntime-gpu": "1.23.2"}
+PACKAGES = {"numpy": "1.24.4", "onnxruntime-gpu": "1.10.0"}
 
 
 def make_profiles():
@@ -26,7 +26,6 @@ def make_profiles():
             ("resnet50", Device.CPU): 0.080,
             ("resnet50", Device.GPU): 0.030,
         },
-        cuda_tf32=False,
         cuda_cudnn_conv_algo_search="EXHAUSTIVE",
         packages=PACKAGES,
     )
@@ -38,10 +37,9 @@ def make_profiles():
         batch_size=8,
         gpu_workers=1,
         preprocess_workers=4,
-        cuda_tf32=False,
         cuda_cudnn_conv_algo_search="EXHAUSTIVE",
         packages=PACKAGES,
-        hardware={"name": "test GPU", "uuid": "test-uuid"},
+        hardware={"name": "NVIDIA Tegra GPU (sysfs)"},
     )
     return singleton, batch
 
@@ -148,8 +146,8 @@ class BatchAwareSchedulerTests(unittest.TestCase):
                 ("resnet50", 4): 0.025,
             },
             batch_size=4, gpu_workers=1, preprocess_workers=4,
-            cuda_tf32=False, cuda_cudnn_conv_algo_search="EXHAUSTIVE",
-            packages=PACKAGES, hardware={"name": "test GPU", "uuid": "test-uuid"},
+            cuda_cudnn_conv_algo_search="EXHAUSTIVE",
+            packages=PACKAGES, hardware={"name": "NVIDIA Tegra GPU (sysfs)"},
         )
         fixed = ResourceAwareScheduler(
             singleton, batch_profile=batch4, gpu_batch_size=4,

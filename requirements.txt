@@ -1,8 +1,17 @@
-# Development/test environment: CPython 3.8.0, Linux x86_64.
-# The GPU wheel expects a compatible CUDA/cuDNN system installation.
+# Jetson Nano / JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell sm_53
+# Target runtime: CPython 3.8.0 + ONNX Runtime GPU 1.10.0 (cp38 aarch64 wheel).
+# Install inside an isolated CPython 3.8.0 virtual environment; never replace system Python.
+# Install the Jetson Nano ONNX Runtime 1.10.0 wheel after this file with:
+#   python -m pip install --no-deps /path/to/onnxruntime_gpu-1.10.0-cp38-cp38-linux_aarch64.whl
+# --no-deps preserves the pinned NumPy; reinstalling an unpinned NumPy can break the app.
+# Do not install generic PyPI GPU wheels (x86_64 / CUDA 12) or nvidia-ml-py.
+# GPU telemetry uses Tegra sysfs (/sys/devices/gpu.0/load).
+
 numpy==1.24.4
 Pillow==10.4.0
 psutil==6.1.1
 matplotlib==3.7.5
-onnxruntime-gpu==1.16.3
-nvidia-ml-py==12.535.161
+protobuf==3.20.3
+flatbuffers==2.0.7
+sympy==1.13.3
+packaging<25

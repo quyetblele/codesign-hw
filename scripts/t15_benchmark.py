@@ -38,8 +38,6 @@ def checked_profile(
     path: Path, expected_cudnn_algo: str = CUDA_CUDNN_CONV_ALGO_SEARCH
 ) -> tuple[ServiceTimeProfile, dict, float]:
     profile = ServiceTimeProfile.from_file(path)
-    if profile.cuda_tf32 is not False:
-        raise ValueError("T15 requires TF32 disabled")
     if profile.cuda_cudnn_conv_algo_search != expected_cudnn_algo:
         raise ValueError("T11 cuDNN algorithm mismatch")
     installed = runtime_packages()
@@ -93,7 +91,6 @@ def validate_trial(summary: dict, config: dict, manifest: WorkloadManifest,
         raise ValueError("job, replay, or manifest validation failed")
     devices = ["cpu"] if policy == "cpu-only" else ["gpu"] if policy == "gpu-only" else ["cpu", "gpu"]
     if (config.get("prepared_devices") != devices
-            or config.get("cuda_tf32") is not False
             or config.get("cuda_cudnn_conv_algo_search") != expected_cudnn_algo
             or config.get("packages") != runtime_packages()):
         raise ValueError("environment, precision, or device configuration mismatch")

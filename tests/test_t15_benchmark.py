@@ -22,7 +22,6 @@ class T15BenchmarkTest(unittest.TestCase):
     def make_profile(self):
         profile = {
             "run_type": "profiling", "status": "passed", "trace_enabled": False,
-            "cuda_tf32": False,
             "cuda_cudnn_conv_algo_search": CUDA_CUDNN_CONV_ALGO_SEARCH,
             "packages": runtime_packages(),
             "profiles": [
@@ -41,7 +40,7 @@ class T15BenchmarkTest(unittest.TestCase):
         self.assertEqual(means, {"cpu": .05, "gpu": .01})
         self.assertAlmostEqual(capacity, 120)
         invalid = json.loads(path.read_text())
-        invalid["packages"]["nvidia-cudnn-cu12"] = "different"
+        invalid["packages"]["onnxruntime-gpu"] = "different"
         path.write_text(json.dumps(invalid))
         with self.assertRaisesRegex(ValueError, "packages differ"):
             checked_profile(path)
@@ -81,7 +80,7 @@ class T15BenchmarkTest(unittest.TestCase):
             "resources": {"metrics": {"cpu_load_pct": {"mean": 20}}},
         }
         config = {
-            "prepared_devices": ["cpu"], "cuda_tf32": False,
+            "prepared_devices": ["cpu"],
             "cuda_cudnn_conv_algo_search": CUDA_CUDNN_CONV_ALGO_SEARCH,
             "packages": runtime_packages(),
         }

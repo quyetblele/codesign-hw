@@ -16,7 +16,6 @@ class ServiceTimeProfile:
     """Measured mean inference time for each model/device pair."""
 
     seconds: Mapping[tuple[str, Device], float]
-    cuda_tf32: bool | None = None
     cuda_cudnn_conv_algo_search: str | None = None
     packages: Mapping[str, str | None] | None = None
 
@@ -37,6 +36,8 @@ class ServiceTimeProfile:
         if not entries:
             raise ValueError("empty service-time profile")
         cuda_tf32 = data.get("cuda_tf32")
+        if cuda_tf32 is True:
+            raise ValueError("TF32 profiles are unsupported on Jetson Nano")
         if cuda_tf32 is not None and type(cuda_tf32) is not bool:
             raise ValueError("invalid cuda_tf32 profile metadata")
         algo_search = data.get("cuda_cudnn_conv_algo_search")
@@ -52,7 +53,7 @@ class ServiceTimeProfile:
         ):
             raise ValueError("invalid runtime package profile metadata")
         profile = cls(
-            entries, cuda_tf32=cuda_tf32, cuda_cudnn_conv_algo_search=algo_search, packages=packages
+            entries, cuda_cudnn_conv_algo_search=algo_search, packages=packages
         )
         for model, device in entries:
             profile.estimate(model, device)
@@ -77,7 +78,6 @@ class BatchServiceTimeProfile:
     batch_size: int
     gpu_workers: int
     preprocess_workers: int
-    cuda_tf32: bool
     cuda_cudnn_conv_algo_search: str
     packages: Mapping[str, str | None]
     hardware: Mapping[str, str | None] | None = None
@@ -104,8 +104,10 @@ class BatchServiceTimeProfile:
             if type(value) is not int or value < 1:
                 raise ValueError(f"invalid {name} in batch profile")
         cuda_tf32 = data.get("cuda_tf32")
-        if type(cuda_tf32) is not bool:
-            raise ValueError("batch profile must specify cuda_tf32")
+        if cuda_tf32 is True:
+            raise ValueError("TF32 batch profiles are unsupported on Jetson Nano")
+        if cuda_tf32 is not None and type(cuda_tf32) is not bool:
+            raise ValueError("invalid cuda_tf32 metadata in batch profile")
         algo_search = data.get("cuda_cudnn_conv_algo_search")
         if algo_search not in {"EXHAUSTIVE", "HEURISTIC", "DEFAULT"}:
             raise ValueError("invalid batch profile cuDNN algorithm metadata")
@@ -140,7 +142,6 @@ class BatchServiceTimeProfile:
             batch_size,
             gpu_workers,
             preprocess_workers,
-            cuda_tf32,
             algo_search,
             packages,
             hardware,

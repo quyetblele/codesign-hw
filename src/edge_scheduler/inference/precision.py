@@ -1,4 +1,3 @@
-"""Pinned numerical settings shared by inference, calibration and scheduling."""
+"""Pinned numerical settings for Jetson Nano CUDA inference and calibration."""
 
-CUDA_TF32_DEFAULT = False
 CUDA_CUDNN_CONV_ALGO_SEARCH = "EXHAUSTIVE"

@@ -78,7 +78,7 @@ def run_mode(model: str, worker_count: int, sequence: list[str],
     def worker(worker_index: int) -> list[dict]:
         backend = OnnxBackend(
             Device.GPU, root=PROJECT_ROOT, model_ids=(model,),
-            warmup_runs=warmup, intra_op_num_threads=2, use_tf32=False,
+            warmup_runs=warmup, intra_op_num_threads=2,
             cudnn_conv_algo_search=CUDA_CUDNN_CONV_ALGO_SEARCH,
         )
         rows = []
@@ -170,7 +170,7 @@ def main() -> int:
         # Reference outputs are computed before each measured configuration.
         reference_backend = OnnxBackend(
             Device.GPU, root=PROJECT_ROOT, model_ids=(model,),
-            warmup_runs=args.warmup, intra_op_num_threads=2, use_tf32=False,
+            warmup_runs=args.warmup, intra_op_num_threads=2,
             cudnn_conv_algo_search=CUDA_CUDNN_CONV_ALGO_SEARCH,
         )
         reference_backend.prepare()

@@ -37,7 +37,6 @@ class BackendUnitTest(unittest.TestCase):
                 "CUDAExecutionProvider",
             ],
         )
-        self.preload = self.enter_patch("preload_dlls", create=True)
 
     def enter_patch(self, name, **kwargs):
         patcher = patch(f"edge_scheduler.inference.onnx_backend.ort.{name}", **kwargs)
@@ -97,7 +96,6 @@ class BackendUnitTest(unittest.TestCase):
         for call in self.factory.call_args_list:
             self.assertFalse(call.kwargs["enable_fallback"])
             self.assertEqual(call.kwargs["providers"], ["CPUExecutionProvider"])
-        self.preload.assert_not_called()
 
     def test_batch_inference_splits_outputs_and_preserves_batch_shape(self):
         backend = self.backend()
@@ -313,30 +311,13 @@ class BackendUnitTest(unittest.TestCase):
     def test_cuda_precision_provider_setting_is_explicit(self):
         backend = self.backend(GPUBackend)
         backend.prepare()
-        import edge_scheduler.inference.onnx_backend as backend_module
-
         requested = [call.kwargs["providers"][0][1] for call in self.factory.call_args_list]
         for options in requested:
-            if backend_module._ort_version_at_least(1, 18):
-                self.assertEqual(options["use_tf32"], 0)
-            else:
-                self.assertNotIn("use_tf32", options)
+            self.assertNotIn("use_tf32", options)
             self.assertEqual(options["cudnn_conv_algo_search"], "EXHAUSTIVE")
         backend.close()
 
-        self.factory.reset_mock()
-        import edge_scheduler.inference.onnx_backend as backend_module
-
-        if backend_module._ort_version_at_least(1, 18):
-            tf32_backend = self.backend(GPUBackend, use_tf32=True)
-            tf32_backend.prepare()
-            requested = [call.kwargs["providers"][0][1] for call in self.factory.call_args_list]
-            self.assertTrue(all(options["use_tf32"] == 1 for options in requested))
-        else:
-            with self.assertRaisesRegex(ValueError, "use_tf32 requires ONNX Runtime >= 1.18"):
-                self.backend(GPUBackend, use_tf32=True)
-
-    def test_legacy_ort_api_omits_newer_session_and_tf32_options(self):
+    def test_ort_1_10_api_omits_unsupported_enable_fallback_kwarg(self):
         import edge_scheduler.inference.onnx_backend as backend_module
 
         backend = self.backend(GPUBackend)
@@ -345,42 +326,24 @@ class BackendUnitTest(unittest.TestCase):
         def legacy_factory(path, sess_options=None, providers=None):
             return original_factory(path, sess_options=sess_options, providers=providers)
 
-        preload = backend_module.ort.preload_dlls
-        delattr(backend_module.ort, "preload_dlls")
-        try:
-            with patch.object(backend_module.ort, "__version__", "1.10.0"), patch.object(
-                backend_module.ort, "InferenceSession", new=legacy_factory
-            ):
-                backend.prepare()
-        finally:
-            backend_module.ort.preload_dlls = preload
+        with patch.object(backend_module.ort, "__version__", "1.10.0"), patch.object(
+            backend_module.ort, "InferenceSession", new=legacy_factory
+        ):
+            backend.prepare()
 
-        self.preload.assert_not_called()
         requested = [call.kwargs["providers"][0][1] for call in self.factory.call_args_list]
         self.assertTrue(all("use_tf32" not in options for options in requested))
         self.assertEqual(len(self.sessions), 2)
         for session in self.sessions:
             session.disable_fallback.assert_called_once()
 
-    def test_legacy_ort_rejects_unsupported_explicit_tf32_setting(self):
-        import edge_scheduler.inference.onnx_backend as backend_module
-
-        with patch.object(backend_module.ort, "__version__", "1.16.3"):
-            with self.assertRaisesRegex(ValueError, "use_tf32 requires ONNX Runtime >= 1.18"):
-                self.backend(GPUBackend, preload_cuda=False, use_tf32=True)
-
     def test_gpu_run_failure_is_not_retried_on_cpu(self):
         backend = self.backend(GPUBackend, device_id=2)
         backend.prepare()
-        self.preload.assert_called_once()
-        import edge_scheduler.inference.onnx_backend as backend_module
-
         expected_options = {
             "device_id": 2,
             "cudnn_conv_algo_search": "EXHAUSTIVE",
         }
-        if backend_module._ort_version_at_least(1, 18):
-            expected_options["use_tf32"] = 0
         self.assertEqual(
             self.factory.call_args.kwargs["providers"][0],
             ("CUDAExecutionProvider", expected_options),
@@ -424,7 +387,6 @@ class BackendUnitTest(unittest.TestCase):
             {"intra_op_num_threads": 0},
             {"device_id": -1},
             {"warmup_runs": True},
-            {"use_tf32": 1},
             {"cudnn_conv_algo_search": "UNKNOWN"},
             {"gpu_mem_limit_mb": 0},
             {"gpu_mem_limit_mb": True},

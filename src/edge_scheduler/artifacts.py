@@ -50,20 +50,16 @@ RUNTIME_PACKAGES = (
     "Pillow",
     "onnxruntime-gpu",
     "psutil",
-    "nvidia-ml-py",
     "matplotlib",
-    "nvidia-cuda-runtime-cu12",
-    "nvidia-cuda-nvrtc-cu12",
-    "nvidia-cublas-cu12",
-    "nvidia-cudnn-cu12",
-    "nvidia-cufft-cu12",
-    "nvidia-curand-cu12",
-    "nvidia-nvjitlink-cu12",
+    "protobuf",
+    "flatbuffers",
+    "sympy",
+    "packaging",
 )
 
 
 def runtime_packages() -> dict[str, str | None]:
-    """Preserve GPU math-library versions; missing optional wheels stay explicit."""
+    """Record installed Jetson Nano runtime package versions; missing packages stay None."""
     result = {}
     for name in RUNTIME_PACKAGES:
         try:

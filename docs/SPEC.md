@@ -1,7 +1,7 @@
 # System Specification — CPU–GPU AI Inference Scheduler (`edge-ai-scheduler`)
 
 **Status:** Living Source of Truth  
-**Scope:** Core runtime, scheduling policies, ONNX backends, telemetry, workload replay, offline reporting, and cross-platform compatibility (x86_64 Linux/WSL2 + Jetson Nano / Python == 3.8.0).
+**Scope:** Core runtime, scheduling policies, ONNX backends, Tegra sysfs telemetry, workload replay, and offline reporting for Jetson Nano (JetPack 4.6.x / CUDA 10.2 / `sm_53` / Python == 3.8.0 / ORT 1.10.0).
 **Related docs:** [Architecture Guide](ARCHITECTURE.md) · [Learning Path](LEARNING_PATH.md) · [User Guide](USER_GUIDE.md) · [Feature Spec Template](specs/_TEMPLATE.md)
 
 ---
@@ -38,13 +38,13 @@ Divide work by package track so teammates can build and test in parallel against
 | `src/edge_scheduler/core/` | **Shared (2-reviewer approval)** | `Job`, `Device`, `JobStatus`, `WorkerState`, `ResourceSnapshot`, `JobEvent`, `WorkerMessage`, Protocols, boundary validators | Importing `runtime/`, `inference/`, or `monitoring/` at runtime; threads; file I/O; ONNX calls |
 | `src/edge_scheduler/runtime/` | **Track A — Orchestration & Scheduling** | `JobQueues`, `ModelBatchQueue`, `Controller`, `WorkerLoop`, `Schedulers`, `ResourceAwareScheduler`, `AdaptiveBatchWaitPolicy`, `ServiceTimeProfile`, `MetricsCollector`, `LiveDisplay`, `ShutdownController`, `Phase` | Model-specific preprocessing, direct ONNX session creation, hardware probing |
 | `src/edge_scheduler/inference/` | **Track B — Inference & Hardware** | `OnnxBackend`, `CPUBackend`, `GPUBackend`, `preprocess`, `model_registry`, `precision`, `verification`, T11 `profiling` | Mutating `Job` state, owning queues, selecting CPU vs GPU, silently falling back GPU → CPU |
-| `src/edge_scheduler/monitoring/` | **Track B/C — Telemetry** | `SystemProbe`, `GPUProbe` (NVML + Tegra sysfs), `ResourceMonitor`, `ResourceCSVLogger`, `WorkerRegistry` | Choosing scheduling policy, mutating `Job` lifecycle, fabricating `0` for unavailable metrics |
+| `src/edge_scheduler/monitoring/` | **Track B/C — Telemetry** | `SystemProbe`, `GPUProbe` (Tegra sysfs), `ResourceMonitor`, `ResourceCSVLogger`, `WorkerRegistry` | Choosing scheduling policy, mutating `Job` lifecycle, fabricating `0` for unavailable metrics |
 | `src/edge_scheduler/workload/`, `reporting.py`, `scripts/` | **Track C — Benchmarks & Reporting** | Seeded workload generation, manifests, replay, paired benchmark harnesses, independent raw-log audits, offline plots/reports | Importing live runtime objects into `reporting.py`; modifying historical run artifacts |
 | `src/edge_scheduler/main.py`, `cli.py`, `artifacts.py` | **Shared Composition Root** | CLI validation, profile/environment verification, pipeline assembly, run directory lifecycle | Being imported by lower-level packages (`core/`, `runtime/`, `inference/`, `monitoring/`) |
 
 ### Dependency Rules
 1. `core/` stays runtime-independent of all other subpackages (`TYPE_CHECKING`-only imports are acceptable only when unavoidable; prefer core-local protocols).
-2. `monitoring/` depends only on `core/` and probe libraries (`psutil`, optional `pynvml`, Tegra sysfs).
+2. `monitoring/` depends only on `core/` and probe libraries (`psutil`, Tegra sysfs).
 3. `inference/` core backend modules depend only on `core/` and `onnxruntime`/`numpy`/`PIL` (standalone CLI `inference/profiling.py` may reuse shared `artifacts`, `runtime/phase.py`, `runtime/run_results.py`, and `monitoring/monitoring_models.py`).
 4. Lower-level modules must never import `main.py`.
 5. `reporting.py` reads saved disk artifacts only and must never depend on live `Controller`/`ResourceMonitor` instances.
@@ -94,29 +94,26 @@ Each run writes to a new UTC directory `<output_dir>/YYYYMMDDTHHMMSSZ_<uuid8>/` 
 Every PR and code agent change must satisfy these invariants (`INV-1`..`INV-7`):
 
 - **`INV-1` — No Silent GPU → CPU Fallback:** When GPU execution is required (`gpu-only`, `round-robin`, `resource-aware`, or `T06_TEST_GPU=1`), CUDA initialization or execution failure must fail explicitly. Never silently fall back to `CPUExecutionProvider` or skip GPU acceptance tests.
-- **`INV-2` — No Fabricated Telemetry:** Missing hardware metrics (e.g., WSL GPU utilization or Tegra unified-memory VRAM) must remain `None` (empty CSV cell) with an explicit reason in `errors_json`, never `0`. Missing NVML/sysfs telemetry must never mark an inference backend unhealthy.
+- **`INV-2` — No Fabricated Telemetry:** Missing hardware metrics (e.g., Tegra unified-memory discrete VRAM or unavailable Tegra sysfs load) must remain `None` (empty CSV cell) with an explicit reason in `errors_json`, never `0`. Missing Tegra sysfs telemetry must never mark an inference backend unhealthy. `--require-gpu-metrics` enforces valid `gpu_utilization_pct` from Tegra sysfs.
 - **`INV-3` — Strict Precision & Calibration Integrity:**
-  - Default CUDA settings: `use_tf32=False`, `cudnn_conv_algo_search="EXHAUSTIVE"`, CPU/GPU parity check `rtol=1e-4, atol=1e-4` (do not relax).
-  - `--cuda-tf32` is a separate performance mode; never mix TF32-on and TF32-off measurements.
-  - `ServiceTimeProfile` and `BatchServiceTimeProfile` must reject failed/incomplete runs, non-finite/non-positive times, ORT-traced profiles (`--verify-cuda`), mismatched `cuda_tf32`, mismatched cuDNN algo search, mismatched runtime packages, or mismatched GPU worker/preprocess/batch/hardware metadata.
+  - Default CUDA setting: `cudnn_conv_algo_search="EXHAUSTIVE"`, CPU/GPU parity check `rtol=1e-4, atol=1e-4` (do not relax). TF32 is unsupported on Maxwell `sm_53` / ORT `1.10.0` and TF32-enabled profiles are rejected.
+  - `ServiceTimeProfile` and `BatchServiceTimeProfile` must reject failed/incomplete runs, non-finite/non-positive times, ORT-traced profiles (`--verify-cuda`), TF32-enabled profiles, mismatched cuDNN algo search, mismatched Jetson runtime packages, or mismatched GPU worker/preprocess/batch/hardware metadata.
 - **`INV-4` — Non-Blocking Snapshots & Bounded Durable Logging:**
   - `ResourceMonitor.snapshot()` never performs hardware probing or disk I/O.
   - `MetricsCollector` uses bounded producer backpressure (250 ms wait) and `fsync` on flush/close; sustained queue overflow or disk sync failures must surface explicitly and mark the run failed rather than hanging or silently dropping events.
 - **`INV-5` — Fail-Safe Scheduling Telemetry:** When per-worker telemetry is missing, stale, or reports a worker unavailable, `ResourceAwareScheduler` must never invent idle capacity.
-- **`INV-6` — Safe Defaults & Opt-In Complexity:** Preserve defaults: `gpu_batch_size=1`, `gpu_workers=1`, `gpu_preprocess_workers=1`, `gpu_batch_wait_ms=1.0`, `adaptive_gpu_batch_wait=False`, `cuda_tf32=False`, preprocessing cache disabled, and only prepare devices required by the chosen scheduler.
+- **`INV-6` — Safe Defaults & Opt-In Complexity:** Preserve defaults: `gpu_batch_size=1`, `gpu_workers=1`, `gpu_preprocess_workers=1`, `gpu_batch_wait_ms=1.0`, `adaptive_gpu_batch_wait=False`, preprocessing cache disabled, and only prepare devices required by the chosen scheduler.
 - **`INV-7` — Path Containment & Asset Separation:** `input_ref` must resolve strictly inside `--root`. Model weights (`models/*.onnx`) and datasets stay outside the built Python wheel and are located via `--root` or `EDGE_SCHEDULER_ROOT`.
 
 ---
 
-## 5. Target Environments & Compatibility Matrix
+## 5. Target Environment (Jetson Nano Only)
 
 All source code in `src/` and `tests/` is locked to **Python `==3.8.0`** (`requires-python = "==3.8.0"`, `from __future__ import annotations`, Ruff `target-version = "py38"`).
 
 | Environment | Python | ONNX Runtime / Telemetry | Requirements File | Notes |
 |---|---|---|---|---|
-| **x86_64 Linux / WSL2 + NVIDIA GPU** (dev/laptop) | `3.8.0` | `onnxruntime-gpu==1.16.3` + `nvidia-ml-py==12.535.161` (`pynvml`) | `requirements.txt` or editable `.[gpu,dev]` | Never install both `onnxruntime` and `onnxruntime-gpu` in one venv. Map `CUDA_VISIBLE_DEVICES` with `--gpu-uuid` or pass `--no-gpu-telemetry`. |
-| **x86_64 CPU-only** (dev/laptop) | `3.8.0` | `onnxruntime==1.16.3` (`CPUExecutionProvider`) | `pip install -e ".[cpu,dev]"` | Supports `cpu-only` pipeline, CPU profiling (`DEVICE=cpu`), and full CPU-safe unit suite. |
-| **Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell `sm_53`)** | `3.8.0` (isolated venv) | `onnxruntime-gpu 1.10.0` (`cp38` aarch64 wheel, `--no-deps`); Tegra sysfs GPU load (`/sys/devices/gpu.0/load`) | `requirements-jetson.txt` | Never replace system Python; never install generic PyPI CUDA 12 wheels or `nvidia-ml-py`. Pass `--no-deps` to preserve pinned NumPy. |
+| **Jetson Nano (JetPack 4.6.x / Ubuntu 18.04 / CUDA 10.2 / Maxwell `sm_53` / aarch64)** | `3.8.0` (isolated venv) | `onnxruntime-gpu 1.10.0` (`cp38` aarch64 wheel, `--no-deps`); Tegra sysfs GPU load (`/sys/devices/gpu.0/load`) | `requirements.txt` | Never replace system Python; never install generic PyPI x86_64/CUDA 12 wheels or `nvidia-ml-py`. Pass `--no-deps` to preserve pinned NumPy. |
 
 ---
 

@@ -45,7 +45,7 @@ def measure(operation, count: int) -> list[float]:
 def benchmark_model(root: Path, model: str, input_ref: str,
                     warmup: int, runs: int, repeats: int) -> dict:
     backend = GPUBackend(root=root, model_ids=(model,), warmup_runs=warmup,
-                         intra_op_num_threads=2, use_tf32=False,
+                         intra_op_num_threads=2,
                          cudnn_conv_algo_search="EXHAUSTIVE")
     backend.prepare()
     try:

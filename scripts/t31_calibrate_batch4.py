@@ -89,13 +89,12 @@ def run_one(model: str, repeat: int, manifest_path: Path,
         "batch_size": config.get("gpu_batch_size") == BATCH_SIZE,
         "preprocess_workers": config.get("gpu_preprocess_workers") == PREPROCESS_WORKERS,
         "batch_wait": config.get("gpu_batch_wait_ms") == WAIT_MS,
-        "tf32": config.get("cuda_tf32") is False,
         "cudnn": config.get("cuda_cudnn_conv_algo_search") == CUDA_CUDNN_CONV_ALGO_SEARCH,
         "packages": config.get("packages") == packages,
         "dropped_samples": summary.get("logger", {}).get("dropped_samples") == 0,
         "resource_samples": summary.get("resources", {}).get("samples", 0) > 0,
-        "vram": summary.get("resources", {}).get("metrics", {}).get(
-            "gpu_memory_used_mb", {}).get("observed_max") is not None,
+        "gpu_util": summary.get("resources", {}).get("metrics", {}).get(
+            "gpu_utilization_pct", {}).get("valid_samples", 0) > 0,
     }
     if not all(checks.values()):
         failed = [key for key, passed in checks.items() if not passed]
@@ -159,7 +158,6 @@ def main() -> int:
         "jobs_per_run": JOBS, "repeats": REPEATS,
         "arrival_interval": ARRIVAL, "models": MODELS,
         "packages": packages, "precision": {
-            "cuda_tf32": False,
             "cuda_cudnn_conv_algo_search": CUDA_CUDNN_CONV_ALGO_SEARCH,
         },
         "started_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),

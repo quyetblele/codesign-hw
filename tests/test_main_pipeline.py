@@ -97,12 +97,12 @@ class MainPipelineTest(unittest.TestCase):
         self.assertTrue(all(float(row["latency_s"]) >= float(row["execution_s"]) for row in rows))
         self.assertTrue((directory / "config.json").is_file())
         config = json.loads((directory / "config.json").read_text())
-        self.assertIs(config["cuda_tf32"], False)
+        self.assertNotIn("cuda_tf32", config)
         self.assertEqual(config["cuda_cudnn_conv_algo_search"], "EXHAUSTIVE")
-        for package in ("Pillow", "onnxruntime-gpu", "nvidia-cudnn-cu12", "nvidia-cublas-cu12",
-                        "nvidia-cuda-runtime-cu12", "nvidia-cuda-nvrtc-cu12",
-                        "nvidia-cufft-cu12", "nvidia-curand-cu12", "nvidia-nvjitlink-cu12"):
+        for package in ("numpy", "Pillow", "onnxruntime-gpu", "psutil",
+                        "matplotlib", "protobuf", "flatbuffers", "sympy", "packaging"):
             self.assertIn(package, config["packages"])
+        self.assertNotIn("nvidia-ml-py", config["packages"])
         with (directory / "resources.csv").open() as stream:
             samples = list(csv.DictReader(stream))
         self.assertGreater(len(samples), 0)
@@ -385,6 +385,49 @@ class MainPipelineTest(unittest.TestCase):
         self.assertEqual(cpu_cls.call_args.kwargs["model_ids"], ("resnet50",))
         self.assertEqual(gpu_cls.call_args.kwargs["model_ids"], ("resnet50",))
 
+    def test_require_gpu_metrics_validates_tegra_gpu_utilization_pct(self):
+        from edge_scheduler.monitoring.gpu_probe import GPUProbe
+
+        load_file = self.directory / "tegra_load"
+        load_file.write_text("450\n", encoding="ascii")
+        out_ok = self.directory / "require_ok"
+        out_ok.mkdir()
+        with patch.object(
+            app, "GPUProbe",
+            side_effect=lambda **kwargs: GPUProbe(load_paths=(load_file,), **kwargs),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = app.main([
+                    "--jobs", "2", "--warmup", "1", "--monitor-interval", "0.01",
+                    "--require-gpu-metrics", "--output-dir", str(out_ok),
+                ])
+        run_ok = next(path for path in out_ok.iterdir() if path.is_dir())
+        report_ok = json.loads((run_ok / "summary.json").read_text())
+        self.assertEqual(code, 0, report_ok)
+        self.assertGreater(
+            report_ok["resources"]["metrics"]["gpu_utilization_pct"]["valid_samples"], 0
+        )
+
+        out_fail = self.directory / "require_fail"
+        out_fail.mkdir()
+        with patch.object(
+            app, "GPUProbe",
+            side_effect=lambda **kwargs: GPUProbe(
+                load_paths=(self.directory / "missing_tegra_load",), **kwargs
+            ),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code_fail = app.main([
+                    "--jobs", "2", "--warmup", "1", "--monitor-interval", "0.01",
+                    "--require-gpu-metrics", "--output-dir", str(out_fail),
+                ])
+        run_fail = next(path for path in out_fail.iterdir() if path.is_dir())
+        report_fail = json.loads((run_fail / "summary.json").read_text())
+        self.assertEqual(code_fail, 1)
+        self.assertTrue(
+            any("Tegra GPU utilization telemetry required" in err for err in report_fail["errors"])
+        )
+
 
 class RunResultsTest(unittest.TestCase):
     def test_metrics_use_successful_jobs_but_throughput_includes_last_failure(self):
@@ -408,7 +451,7 @@ class RunResultsTest(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("T06_TEST_GPU") == "1" and os.environ.get("T08_TEST_GPU", "1") == "1",
-                     "set T06_TEST_GPU=1 T08_TEST_GPU=1 for the real controller/ONNX/NVML pipeline")
+                     "set T06_TEST_GPU=1 T08_TEST_GPU=1 for the real Jetson controller/ONNX/Tegra pipeline")
 class RealPipelineIntegrationTest(unittest.TestCase):
     def test_three_policies_with_real_backends_resources_and_cuda_traces(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -429,7 +472,7 @@ class RealPipelineIntegrationTest(unittest.TestCase):
                     self.assertFalse(report["logger"]["running"])
                     expected_cpu = 4 if policy == "cpu-only" else 0 if policy == "gpu-only" else 2
                     self.assertEqual(report["jobs"]["devices"]["cpu"]["assigned"], expected_cpu)
-                    self.assertGreater(report["resources"]["metrics"]["gpu_memory_total_mb"]["valid_samples"], 0)
+                    self.assertGreater(report["resources"]["metrics"]["gpu_utilization_pct"]["valid_samples"], 0)
                     if policy == "cpu-only":
                         self.assertEqual(report["session_providers"]["gpu"], {})
                         self.assertEqual(report["profiles"]["gpu"], {})

@@ -85,7 +85,7 @@ def run_model(model: str, refs: list[str], repeats_per_image: int,
               repeats: int, warmup: int, cache_bytes: int, seed: int) -> dict:
     backend = OnnxBackend(
         Device.GPU, root=PROJECT_ROOT, model_ids=(model,),
-        warmup_runs=warmup, intra_op_num_threads=2, use_tf32=False,
+        warmup_runs=warmup, intra_op_num_threads=2,
         cudnn_conv_algo_search=CUDA_CUDNN_CONV_ALGO_SEARCH,
     )
     backend.prepare()
